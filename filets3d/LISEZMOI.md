@@ -14,7 +14,7 @@
 1. Décompressez `FILETS_Godot3D.zip`.
 2. Ouvrez Godot 4.3 ou plus récent, cliquez **Importer**, puis choisissez `filets3d/project.godot`.
 3. Cliquez **Importer et éditer**, puis **Exécuter le projet** (F5).
-4. Dans la simulation, choisissez un scénario en haut à gauche, puis cliquez **▶ Démarrer**.
+4. Dans la simulation, choisissez un scénario en bas à droite, puis cliquez **▶ Démarrer**.
 
 Aucun plugin ni modèle externe n'est nécessaire. Toute la 3D (terrain, lac, maisons, pontons, barques, pêcheurs, poissons, arbres) est générée par le code au lancement.
 Dans l'éditeur, la scène `main.tscn` ne montre que le ciel, le soleil et la caméra. La vallée apparaît quand le projet est exécuté.
@@ -23,60 +23,62 @@ Dans l'éditeur, la scène `main.tscn` ne montre que le ciel, le soleil et la ca
 
 | Action | Comment |
 |---|---|
-| Démarrer / Pause / Reprendre | boutons du haut, ou **Espace** |
-| Réinitialiser | bouton **↺ Réinitialiser** (repart au jour 0 avec les paramètres choisis) |
-| Vitesse | curseur (jours simulés par seconde) |
-| Changer de scénario | liste déroulante A / B / C (réinitialise la partie) |
-| Choc | bouton **☀ Sécheresse** : le stock est divisé par deux |
-| Comparer les scénarios | **Comparer A · B · C** : les trois scénarios en accéléré, mêmes paramètres et même graine |
-| Caméra | glisser avec le clic gauche ou droit pour tourner, molette pour zoomer, clic du milieu pour déplacer, **R** ou **Vue** pour revenir à la vue d'ensemble |
-| Plein écran 3D | **H** ou **Masquer l'interface** |
-| Mode cinéma | **C** ou bouton **Cinéma** : la caméra tourne seule et suit les barques ou le conseil. **C** ou **Échap** pour revenir. |
+| Démarrer / Pause / Reprendre | en bas à droite, ou **Espace** |
+| Réinitialiser | bouton **↺** (repart au jour 1 ; on peut alors changer de scénario) |
+| Vitesse | curseur en bas à droite (jours simulés par seconde) |
+| Changer de scénario | liste A / B / C, visible avant le départ |
+| Ouvrir un panneau | barre en haut à droite, ou touches **1** à **7**. Le même bouton, **✕** ou **Échap** le referme. |
+| Choisir un pêcheur | clic sur sa barque ou sur lui, flèches **‹ ›** du widget en bas à gauche, ou clic dans la liste **Pêcheurs** |
+| Choc | **Réglages** → **Sécheresse** : le stock est divisé par deux |
+| Comparer les scénarios | **Étude** → **Expériences** → **Comparer A · B · C** : les trois scénarios en accéléré, mêmes paramètres et même graine |
+| Caméra | glisser avec le clic gauche ou droit pour tourner, molette pour zoomer, clic du milieu pour déplacer, **R** pour revenir à la vue d'ensemble |
+| Masquer l'interface | **H** (**F11** : plein écran) |
+| Suivre un pêcheur | **F** ou bouton **Suivre** : la caméra suit le pêcheur, au ralenti pour voir chaque geste. Un autre appui sur **F** passe au suivant. **Échap** pour quitter. |
+| Mode cinéma | **C** ou **Réglages** → **Cinéma** : la caméra tourne seule et suit les barques ou le conseil. **C** ou **Échap** pour revenir. |
 
 ## Ce que l'on voit
 
 - **En 3D :**
-  - quatre villages colorés (Ostrel en rouge, Bramois en bleu, Tilque en jaune, Hennad en vert), chacun avec ses maisons, son ponton, son étal de marché et un panneau indiquant le nombre de pêcheurs ;
-  - les pêcheurs marchent jusqu'au ponton, rament vers leur coin de pêche, relèvent leurs filets (« +120 kg »), puis rentrent vendre au marché ;
+  - quatre villages colorés (Ostrel en rouge, Bramois en bleu, Tilque en jaune, Hennad en vert), chacun avec ses maisons, son ponton, son étal de marché et son nom, avec les prises du jour ;
+  - la **Halle**, un marché à part au bord du lac : étals rivaux dont les caisses se remplissent, ardoises avec les prix, drapeau quand une commande est ouverte, foule plus ou moins dense, comptoir et auberge ;
+  - les pêcheurs marchent jusqu'au ponton, rament vers leur coin de pêche, lancent, attendent, luttent avec le poisson (« +27 kg ») ou le perdent, puis rament vendre à la Halle, vendent au village ou gardent leur poisson ;
+  - la canne plie et la ligne rougit et vibre quand elle risque de casser ; le bouchon s'agite, plonge ou reste immobile selon ce qui se passe dessous ;
+  - les ombres de poissons suivent la densité réelle de chaque coin, et s'enfuient quand on fait du bruit ;
   - le soir, ils rejoignent le feu devant la maison de l'ancien pour le conseil, et leurs paroles s'affichent en bulles ;
-  - le nombre de poissons visibles suit le stock, et l'eau se trouble quand le lac se vide ;
+  - l'eau se trouble après la pluie et quand le lac se vide ;
   - chapeau de paille = famille prudente, casquette = nouveau venu endetté ;
   - cycle jour et nuit : lever et coucher du soleil, étoiles, lune, fenêtres et lanternes allumées le soir, feu du conseil ;
-  - météo et saisons (feuillage d'automne, neige en hiver, pluie, brume, canicule) ;
+  - météo et saisons (feuillage d'automne, neige en hiver, pluie, brume, canicule) ; vagues, écume, ombres des nuages et éclairs suivent le vent et l'orage ;
   - après une **sécheresse**, le niveau du lac baisse et une bande de vase apparaît sur les rives ;
   - poissons qui sautent, ronds dans l'eau, oiseaux, fumée des cheminées, sillage des barques.
-- **Réglages d'affichage** (onglet Paramètres, section « Affichage ») :
+- **Réglages d'affichage** (panneau Réglages, section « Affichage ») :
   - qualité graphique Basse, Moyenne ou Haute (choisissez **Basse** si l'ordinateur rame) ;
   - météo automatique ou fixe, saisons activées ou non, durée d'une saison.
-  - Ces réglages sont **purement visuels** : ils ne changent ni le lac ni les décisions des pêcheurs.
-- **Indicateurs :**
-  - jour, stock, état du lac (Durable, Fragile, Critique, Effondré) ;
-  - taux r et régénération actuelle R(B) ;
-  - prélèvement réel et prélèvement annoncé ;
-  - pression de pêche, pêcheurs actifs, règle commune ;
-  - coopération collective, respect des règles, statut de la norme, détail par village.
-- **Graphiques :**
-  - stock réel comparé à un lac témoin ;
-  - coopération et respect au fil des jours ;
-  - prélèvement par jour comparé à la régénération et au RMD.
-- **Onglets :**
-  - Journal (sorties, ventes, paroles, rumeurs) ;
-  - Conseil (débats et votes) ;
-  - Pêcheurs (annoncé et réel, réputation, argent) ;
-  - Paramètres ;
-  - Expériences (tableau comparatif de toutes les parties) ;
-  - Modèle (équations et hypothèses).
+  - La qualité graphique est purement visuelle. **La météo et les saisons, elles, agissent sur la partie en pêche réaliste** : touches, sorties, décisions. Elles redeviennent décoratives avec le modèle d'origine.
+- **Toujours à l'écran :**
+  - en haut à gauche : heure, jour, temps, vent, baromètre et état du lac ;
+  - en bas à gauche : le pêcheur choisi, son argent, ce qu'il fait, son énergie, sa ligne et son vivier ;
+  - en bas à droite : lecture et vitesse.
+- **Panneaux, à ouvrir au besoin :**
+  - Marché (prix par étal, évolution, commandes, caisses, dernières ventes) ;
+  - Pêcheurs (annoncé et réel, réputation, argent), et Sorties (geste, matériel, énergie, vivier, et ce que chacun croit du lac) ;
+  - Lac (stock, régénération, prélèvement réel et annoncé, pression, densité de chaque coin, règle commune, coopération, norme, villages) ;
+  - Journal (sorties, paroles, rumeurs, météo, marché) et Conseil (débats et votes) ;
+  - Courbes (stock et lac témoin, coopération et respect, prélèvement et régénération ; la souris affiche les valeurs et les événements) ;
+  - Étude : Expériences, Monitoring, Modèle (équations et hypothèses) ;
+  - Réglages.
 
 ## Le modèle, en bref
 
 L'onglet **Modèle** de la simulation donne le détail.
 
 - **Régénération :** `dB/dt = r·B·(1 − B/K)·φ(B) − H`. Le facteur φ est un effet Allee : sous 8 % de K, le stock décline même sans pêche, ce qui rend l'effondrement possible. Le stock ne devient jamais négatif.
-- **Prélèvement par sortie :** `h = min(prise voulue, 0,06·B, 250 kg)`. Un lac appauvri rapporte moins pour la même peine.
+- **Prélèvement par sortie, pêche réaliste (défaut) :** le pêcheur part avec un objectif et lance sa ligne jusqu'à l'atteindre, s'épuiser ou se décourager. Rien n'est garanti. Voir `docs/peche_realiste.md`.
+- **Prélèvement par sortie, modèle d'origine :** `h = min(prise voulue, 0,06·B, 250 kg)`. Dans les deux cas, un lac appauvri rapporte moins pour la même peine.
 - **Incitations :**
   - des frais quotidiens ;
   - les dettes des nouveaux venus, avec intérêts ;
-  - un prix qui baisse quand le marché est saturé ;
+  - un prix qui baisse quand le marché est saturé, et un vrai marché de village (voir `docs/economie_village.md`) ;
   - une estimation imparfaite du stock.
 - **Conseil du soir :** chacun propose une limite et vote. La médiane des propositions est mise aux voix le lendemain. Une règle qui perd la majorité deux fois est abandonnée.
 - **La coopération n'est pas imposée :** elle dépend des besoins, de la peur de l'épuisement, de la surveillance et des reproches.
@@ -92,13 +94,13 @@ Les paramètres sont identiques dans les trois cas : même lac, mêmes pêcheurs
 | **B — Coopération collective** | conseil de vallée | visibles (surveillance mutuelle) |
 | **C — Coopération imparfaite** | conseil de vallée | cachées (on peut tricher) |
 
-Résultats obtenus avec les réglages par défaut (12 pêcheurs, 80 jours, graines 42 à 44) :
+Résultats avec les règles fixes (12 pêcheurs, 80 jours ; graines 42 à 45 pour la version du jeu, 42 à 44 pour le modèle d'origine) :
 
-| Scénario | Résultat sur les 3 graines | Stock final |
+| Scénario | Stock final, pêche réaliste et marché | Stock final, modèle d'origine |
 |---|---|---|
-| A | le lac s'effondre à chaque fois | 0 % |
-| B | le lac reste durable | 62 à 68 % |
-| C | le lac reste fragile | 33 à 45 % |
+| A | 36 à 40 % : le lac décline nettement | 0 % : le lac s'effondre à chaque fois |
+| B | 75 à 83 % : durable | 62 à 68 % : durable |
+| C | 60 à 74 % : durable | 33 à 45 % : fragile |
 
 Ce sont les sorties de ce modèle avec des paramètres illustratifs, pas des résultats empiriques sur un vrai lac.
 
@@ -109,7 +111,7 @@ Par défaut, les pêcheurs suivent des règles de comportement explicites (ongle
 1. Ouvrez le fichier **`.env`**, à la racine du projet (à côté de `project.godot`), avec le Bloc-notes.
 2. Collez vos clés après `GROQ_API_KEY=`, `GEMINI_API_KEY=` et `OPENROUTER_API_KEY=`, sans espace ni guillemets.
 3. Choisissez le modèle de chaque village avec les lignes `VILLAGE_OSTREL=groq`, etc. Valeurs possibles : `groq`, `gemini`, `openrouter`, `mistral`, `ollama`, `heuristique`. `heuristique` signifie des règles fixes, sans IA, ce qui en fait un groupe témoin.
-4. Enregistrez. Dans le jeu, ouvrez l'onglet **Paramètres**, puis la section « Modèles de langage » :
+4. Enregistrez. Dans le jeu, ouvrez le panneau **Réglages**, puis la section « Modèles de langage » :
    - **Recharger le .env** relit le fichier sans relancer le jeu ;
    - **Tester les connexions** vérifie chaque clé et chaque nom de modèle ;
    - cochez **Pêcheurs pilotés par des LLM**, puis cliquez sur **Appliquer et réinitialiser**.
@@ -139,11 +141,13 @@ Chaque partie écrit des fichiers CSV dans le dossier utilisateur de Godot (`use
 - `jours.csv` : stock, prélèvement, régénération, coopération, respect, pression, état ;
 - `pecheurs.csv` ;
 - `evenements.csv` ;
+- `peche.csv` : un lancer par ligne (pêche réaliste) ;
+- `marche.csv` : une vente ou un achat par ligne (marché de village) ;
 - `appels_llm.csv` : le **monitoring** (voir plus bas).
 
 ## Monitoring : le LLM décide-t-il vraiment ?
 
-L'onglet **Monitoring** (panneau de droite) répond à la question « ce comportement vient-il du LLM ? ».
+L'onglet **Monitoring** (panneau **Étude**) répond à la question « ce comportement vient-il du LLM ? ».
 
 - **Pour chaque village :**
   - la part des décisions et des paroles réellement produites par le LLM ;
@@ -166,14 +170,15 @@ L'onglet **Monitoring** (panneau de droite) répond à la question « ce comport
 
 ## Tests fournis
 
-- `godot --headless --path . --script res://tests/run_headless.gd -- 80 3` : compare A, B et C sur plusieurs graines, sans affichage.
+- `godot --headless --path . --script res://tests/run_headless.gd -- 80 3` : compare A, B et C sur plusieurs graines, sans affichage, avec le modèle d'origine. Ajoutez `realiste` à la fin pour la pêche réaliste et le marché.
+- `godot --headless --path . --script res://tests/test_peche.gd` : teste la pêche réaliste et le marché (météo, zones, touches, prix, ventes, ressources, rejeu).
 - `godot --path . --script res://tests/test_interface.gd` : teste les boutons, les scénarios, les paramètres, la sécheresse et la comparaison.
 - `godot --headless --path . --script res://tests/record_run.gd -- 10 mon-run 6` : enregistre un run réel avec les LLM du `.env` (mode synchrone, sécheresse injectée au jour 6) dans `runs/mon-run/`.
 - `godot --headless --path . --script res://tests/replay_run.gd -- res://runs/rendu-final-c42` : rejoue un run enregistré **sans aucun appel à un LLM** et le compare jour par jour à l'original.
 
 ## Rejouer un run sans LLM
 
-Onglet **Expériences** → « Rejouer un run enregistré » → choisissez un run → **▶ Rejouer** → **▶ Démarrer**. Chaque pêcheur reçoit exactement la réponse que son modèle avait donnée : aucune clé ni aucun quota n'est nécessaire. Le haut de l'écran affiche « ▶ REJEU (sans LLM) ». **Revenir aux vrais modèles** quitte le rejeu. Seuls les runs joués en mode synchrone (« Temps continu » décoché) sont rejouables à l'identique.
+Onglet **Expériences** → « Rejouer un run enregistré » → choisissez un run → **▶ Rejouer** → **▶ Démarrer**. Chaque pêcheur reçoit exactement la réponse que son modèle avait donnée : aucune clé ni aucun quota n'est nécessaire. Le widget en haut à gauche affiche « Rejeu sans LLM ». **Revenir aux vrais modèles** quitte le rejeu. Seuls les runs joués en mode synchrone (« Temps continu » décoché) sont rejouables à l'identique.
 
 ## Organisation du code
 
@@ -182,6 +187,9 @@ scenes/main.tscn              scène principale : ciel, soleil, caméra (le rest
 scripts/main.gd               relie la simulation, le monde 3D et l'interface
 scripts/simulation.gd         moteur : temps, sorties, marché, conseil, indicateurs, scénarios, CSV
 scripts/lake.gd               dynamique du lac (logistique + effet Allee)
+scripts/tuning.gd             tous les réglages de la pêche réaliste
+scripts/fishing/              pêche réaliste : météo, zones, touches, sorties, décisions (sans affichage)
+scripts/market/               marché de village : étals et prix, décisions de vente, trajets (sans affichage)
 scripts/fisher.gd             données d'un pêcheur
 scripts/brain.gd              comportements (règles heuristiques, ou prompts LLM)
 scripts/norm_tracker.gd       détection d'une norme (et non d'une simple coïncidence)
@@ -189,8 +197,16 @@ scripts/llm_client.gd         connexion aux LLM : lecture du .env, un fournisseu
 scripts/world/geo.gd          géographie : forme du lac, relief, chemins
 scripts/world/world_builder.gd  construction 3D : terrain, eau, villages, arbres, poissons
 scripts/world/fisher_avatar.gd  personnage et barque animés
+scripts/world/angler_rig.gd     canne, ligne, bouchon et gestes du pêcheur
+scripts/world/wave_field.gd     vagues communes à l'eau, aux barques et aux bouchons
+scripts/world/lake_fx.gd        éclaboussures, brume, embruns, éclairs
+scripts/world/fish_shoals.gd    ombres de poissons selon la densité
+scripts/world/market_hub.gd     la Halle : étals, ardoises, foule
 scripts/world/orbit_camera.gd   caméra orbitale
-scripts/ui/hud.gd             interface, indicateurs, onglets, comparaison
+scripts/ui/hud.gd             interface : panneaux, réglages, comparaison
+scripts/ui/ui_kit.gd          couleurs, tailles et espaces communs
+scripts/ui/corner_widgets.gd  widgets de coin (temps, pêcheur choisi)
+scripts/ui/market_panel.gd    panneau Marché
 scripts/ui/series_chart.gd    graphiques
 data/lore.json                récits des pénuries, anciens accords
 .env                          vos clés d'API et le modèle de chaque village (fichier privé)

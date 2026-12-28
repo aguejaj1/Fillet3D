@@ -5,7 +5,7 @@ extends Node3D
 ## rame jusqu'à son coin de pêche, lance et relève son filet, revient avec son panier, passe au marché
 ## et rentre chez lui. Le soir, il rejoint le conseil autour du feu chez l'ancien.
 
-enum Phase { IDLE, TO_DOCK, ROW_OUT, FISHING, ROW_BACK, TO_MARKET }
+enum Phase { IDLE, TO_DOCK, ROW_OUT, FISHING, ROW_BACK, TO_MARKET, ERRAND, TRADING }
 
 const WALK := 260.0   ## vitesse à pied (unités par jour simulé)
 const ROW := 230.0    ## vitesse en barque
@@ -51,6 +51,10 @@ var _gait: float = 0.0
 var _row: float = 0.0
 var _speed: float = 0.0
 var _last_pos: Vector3
+var rig: AnglerRig                   ## canne, ligne et bouchon (null avec le modèle d'origine : pêche au filet)
+var _move_left: float = 0.0          ## jours restants pour finir le trajet en cours
+var _ease: float = 1.0               ## 0..1 : fondu en cours depuis la pose précédente
+var _face := Vector3.ZERO            ## ce qu'il regarde pendant qu'il marchande
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +231,7 @@ func setup(fisher: Fisher, w: WorldBuilder, s: Simulation) -> void:
 	bubble.width = 520
 	bubble.position = Vector3(0, 2.3, 0)
 	bubble.visible = false
+	bubble.visibility_range_end = 60.0   # illisible de plus loin ; le Journal garde tout
 	bubble.render_priority = 10
 	bubble.outline_render_priority = 9
 	body.add_child(bubble)
@@ -351,6 +356,12 @@ func setup(fisher: Fisher, w: WorldBuilder, s: Simulation) -> void:
 	position = home
 	_last_pos = position
 	_place_boat_moored()
+	if s.fishing != null:
+		rig = AnglerRig.new()
+		rig.name = "Canne_" + f.nom
+		w.add_child(rig)
+		rig.setup(self, s.fishing, w.fx, w.fish_mm.mesh)
+		rig.state_shown.connect(_on_fishing_state)
 
 
 func _place_boat_moored() -> void:
@@ -405,6 +416,9 @@ func step(dt_days: float, council_goal: Variant, real_dt: float = 0.016) -> void
 		_bubble_until = now + 0.5
 	name_label.visible = world.get_meta("show_names", true)
 
+	if rig != null:
+		_step_live(dt_days, council_goal, real_dt, now)
+		return
 	if f.trip_id != seen_trip:
 		seen_trip = f.trip_id
 		phase = Phase.TO_DOCK
@@ -422,6 +436,242 @@ func step(dt_days: float, council_goal: Variant, real_dt: float = 0.016) -> void
 		at_council = council_goal != null and path.is_empty()
 	_move(dt_days)
 	_animate(real_dt, now)
+
+
+# ---------------------------------------------------------------------------
+# PÊCHE RÉALISTE : l'avatar suit les états annoncés par FishingSystem
+# ---------------------------------------------------------------------------
+
+func _on_fishing_state(st: int, info: Dictionary) -> void:
+	_move_left = float(info["duree"])
+	if st in range(Angler.St.IDLE, Angler.St.REST + 1) and phase != Phase.FISHING:
+		# En accéléré, plusieurs étapes passent en une image : se recaler sur la place annoncée
+		var at: Vector3 = info["pos"]
+		path.clear()
+		position = Vector3(at.x, Geo.water_level, at.z)
+		_last_pos = position
+	match st:
+		Angler.St.WALK_OUT:
+			phase = Phase.TO_DOCK
+			_to_dock()
+			catch_label.visible = false
+			basket.visible = false
+		Angler.St.ROW_OUT, Angler.St.RELOCATE, Angler.St.ROW_BACK, Angler.St.ROW_MARKET:
+			if phase == Phase.TO_DOCK:
+				position = Vector3(mooring.x, Geo.water_level, mooring.z)
+			elif phase in [Phase.ERRAND, Phase.TRADING]:     # il remonte dans la barque laissée au quai de la Halle
+				position = Vector3(boat.position.x, Geo.water_level, boat.position.z)
+			phase = Phase.ROW_BACK if st == Angler.St.ROW_BACK else Phase.ROW_OUT
+			catch_label.visible = false
+			path = PackedVector3Array([mooring if st == Angler.St.ROW_BACK else info["cible"]])
+		Angler.St.DOCKED:
+			if world.live_market:
+				_go_home(float(info["vivier"]) > 0.5)
+			else:
+				basket.visible = float(info["kg"]) > 0.0
+				_leave_boat()
+		Angler.St.WALK_STALL:
+			_walk_to_stall(int(info["etal"]), info["cible"], float(info["vivier"]) > 0.5)
+		Angler.St.TRADE, Angler.St.INN:
+			phase = Phase.TRADING
+			_ease = 0.0
+			path.clear()
+			var at2 := Geo.stall_spot(int(info["etal"]), f.id)
+			position = Vector3(at2.x, position.y, at2.z)
+			_last_pos = position
+			_face = _stall_center(int(info["etal"]))
+			basket.visible = float(info["vivier"]) > 0.5 and st == Angler.St.TRADE
+		Angler.St.WALK_QUAY:
+			phase = Phase.ERRAND
+			_ease = 0.0
+			basket.visible = float(info["vivier"]) > 0.5
+			path = PackedVector3Array([info["cible"], _beside_boat()])
+		Angler.St.LAND:
+			phase = Phase.FISHING
+			catch_label.text = "+%d kg" % int(round(float(info["kg"])))
+			catch_label.visible = true
+		_:
+			phase = Phase.FISHING
+			if st == Angler.St.WINDUP:
+				catch_label.visible = false
+
+
+## Sur le quai de la Halle, à hauteur de sa barque.
+func _beside_boat() -> Vector3:
+	var b := Geo.market_berth(f.id)
+	var q := Geo.market_point(0.0, 0.0)
+	var out := (Geo.market_point(0.0, 1.0) - q)
+	return q + out * (b - q).dot(out)
+
+
+func _stall_center(stall: int) -> Vector3:
+	match stall:
+		Tuning.SHOP:
+			return Geo.market_point(-10.6, -1.8)
+		Tuning.INN:
+			return Geo.market_point(11.2, -1.8)
+	return world.hub.stalls[stall].origin
+
+
+func _walk_to_stall(stall: int, to: Vector3, loaded: bool) -> void:
+	basket.visible = loaded
+	catch_label.visible = false
+	_ease = 0.0
+	if stall >= Tuning.VILLAGE_STALL and stall < Tuning.SHOP:
+		if phase == Phase.ROW_BACK:                 # il débarque chez lui
+			_place_boat_moored()
+			position = _dock_end()
+			path = PackedVector3Array([_dock_base()])
+			path.append_array(Geo.land_path(_dock_base(), to))
+		else:
+			_walk_to(to)
+	elif phase == Phase.TRADING or phase == Phase.ERRAND:
+		path = PackedVector3Array([to])
+	else:                                           # il débarque à la Halle
+		var berth := Geo.market_berth(f.id)
+		boat.position = Vector3(berth.x, boat.position.y, berth.z)
+		position = _beside_boat()
+		path = PackedVector3Array([Geo.market_point(0.0, -7.4), to])
+	phase = Phase.ERRAND
+	_last_pos = position
+
+
+## Journée finie : il rentre chez lui, son poisson invendu sur le dos.
+func _go_home(loaded: bool) -> void:
+	basket.visible = loaded
+	catch_label.visible = false
+	if phase in [Phase.ROW_BACK, Phase.ROW_OUT, Phase.FISHING]:
+		_place_boat_moored()
+		position = _dock_end()
+	elif boat.position.distance_to(mooring) > 3.0:
+		_place_boat_moored()
+	phase = Phase.IDLE
+	_ease = 0.0
+	idle_goal = Vector3(1e6, 0, 0)
+
+
+func _leave_boat() -> void:
+	phase = Phase.TO_MARKET
+	_place_boat_moored()
+	catch_label.visible = false
+	position = _dock_end()
+	path = PackedVector3Array([_dock_base()])
+	path.append_array(Geo.land_path(_dock_base(), world.markets[f.village_index]))
+
+
+func _step_live(dt_days: float, council_goal: Variant, dt: float, now: float) -> void:
+	at_council = false
+	if phase == Phase.IDLE:
+		var goal: Vector3 = council_goal if council_goal != null else home
+		if goal.distance_to(idle_goal) > 0.5:
+			idle_goal = goal
+			_walk_to(goal)
+		at_council = council_goal != null and path.is_empty()
+	match phase:
+		Phase.FISHING:
+			pass
+		Phase.TRADING:
+			_fix_height(false)
+			rotation.y = lerp_angle(rotation.y, atan2(_face.x - position.x, _face.z - position.z), 1.0 - exp(-dt * 7.0))
+		Phase.TO_DOCK, Phase.ROW_OUT, Phase.ROW_BACK, Phase.ERRAND:
+			# Le trajet dure exactement ce que dit la simulation
+			var total := 0.0
+			var p := position
+			for q in path:
+				total += Vector2(q.x - p.x, q.z - p.z).length()
+				p = q
+			var share: float = clampf(dt_days / maxf(_move_left, 0.00001), 0.0, 1.0)
+			_move_left -= dt_days
+			_advance_path(total * share)
+			_fix_height(phase in [Phase.ROW_OUT, Phase.ROW_BACK])
+		_:
+			_advance_path(WALK * dt_days)
+			_fix_height(false)
+			if path.is_empty() and phase == Phase.TO_MARKET:
+				phase = Phase.IDLE
+				basket.visible = false
+				idle_goal = Vector3(1e6, 0, 0)
+	_float_boat(dt)
+	if phase == Phase.FISHING:
+		wake.emitting = false
+		_last_pos = position
+		oar_l.rotation = oar_l.rotation.lerp(Vector3(0, 1.25, 0.05), 0.15)
+		oar_r.rotation = oar_r.rotation.lerp(Vector3(0, -1.25, -0.05), 0.15)
+	elif phase == Phase.TRADING:
+		wake.emitting = false
+		_last_pos = position
+		_speed = 0.0
+		_blend_pose(AnglerPose.target(rig.state, rig.progress(), now, 0.0, rig.energy, f.id), 1.0 - exp(-dt * float(Tuning.FX["fondu_pose"])))
+	else:
+		head.rotation = head.rotation.lerp(Vector3.ZERO, 0.2)
+		torso.rotation.z = lerpf(torso.rotation.z, 0.0, 0.2)
+		_animate_eased(dt, now)
+	rig.step(dt_days, dt)
+
+
+func _blend_pose(goal: PackedFloat32Array, k: float) -> void:
+	hips.position.y = lerpf(hips.position.y, goal[AnglerPose.HIPS_Y], k)
+	body.position = body.position.lerp(Vector3.ZERO, k)
+	body.rotation.y = lerp_angle(body.rotation.y, 0.0, k)
+	torso.rotation = torso.rotation.lerp(Vector3(goal[AnglerPose.TORSO_X], 0, goal[AnglerPose.TORSO_Z]), k)
+	arm_l.rotation = arm_l.rotation.lerp(Vector3(goal[AnglerPose.ARM_L_X], 0, goal[AnglerPose.ARM_L_Z]), k)
+	arm_r.rotation = arm_r.rotation.lerp(Vector3(goal[AnglerPose.ARM_R_X], 0, goal[AnglerPose.ARM_R_Z]), k)
+	leg_l.rotation.x = lerpf(leg_l.rotation.x, goal[AnglerPose.LEG_L], k)
+	leg_r.rotation.x = lerpf(leg_r.rotation.x, goal[AnglerPose.LEG_R], k)
+	head.rotation = head.rotation.lerp(Vector3(goal[AnglerPose.HEAD_X], goal[AnglerPose.HEAD_Y], 0), k)
+
+
+## Même animation que d'habitude (marche, rame, repos), en fondu depuis la pose d'avant quand il vient de changer d'activité.
+func _animate_eased(dt: float, now: float) -> void:
+	if _ease >= 1.0:
+		_animate(dt, now)
+		return
+	var from: Array = [hips.position.y, torso.rotation, arm_l.rotation, arm_r.rotation, leg_l.rotation.x, leg_r.rotation.x]
+	_animate(dt, now)
+	_ease = minf(1.0, _ease + dt * 2.5)
+	var k: float = 1.0 - exp(-dt * lerpf(8.0, 60.0, _ease))
+	hips.position.y = lerpf(from[0], hips.position.y, k)
+	torso.rotation = (from[1] as Vector3).lerp(torso.rotation, k)
+	arm_l.rotation = (from[2] as Vector3).lerp(arm_l.rotation, k)
+	arm_r.rotation = (from[3] as Vector3).lerp(arm_r.rotation, k)
+	leg_l.rotation.x = lerpf(from[4], leg_l.rotation.x, k)
+	leg_r.rotation.x = lerpf(from[5], leg_r.rotation.x, k)
+
+
+func _advance_path(budget: float) -> void:
+	while budget > 0.0 and path.size() > 0:
+		var t: Vector3 = path[0]
+		var flat := Vector3(t.x - position.x, 0, t.z - position.z)
+		var dist: float = flat.length()
+		if dist <= budget + 0.0001:
+			position = Vector3(t.x, position.y, t.z)
+			path.remove_at(0)
+			budget -= dist
+			continue
+		rotation.y = lerp_angle(rotation.y, atan2(flat.x, flat.z), 0.35)
+		position += flat / dist * budget
+		return
+
+
+## La barque épouse la houle ; elle penche vers le poisson pendant un combat.
+func _float_boat(dt: float) -> void:
+	var aboard: bool = phase == Phase.ROW_OUT or phase == Phase.ROW_BACK or phase == Phase.FISHING
+	if aboard:
+		boat.position.x = position.x
+		boat.position.z = position.z
+		if phase != Phase.FISHING:
+			boat.rotation.y = rotation.y
+	var y: float = Geo.water_level + WaveField.height(boat.position.x, boat.position.z) * 0.8 + 0.10
+	boat.position.y = lerpf(boat.position.y, y, 1.0 - exp(-dt * 8.0))
+	var s := WaveField.slope(boat.position.x, boat.position.z).rotated(boat.rotation.y)
+	var heel: float = 0.0
+	if phase == Phase.FISHING and rig.state == Angler.St.FIGHT:
+		var to := rig.facing() - boat.position
+		heel = clampf(rig.tension, 0.0, 1.2) * 0.13 * signf(boat.global_transform.basis.x.dot(to))
+	boat.rotation.x = lerpf(boat.rotation.x, clampf(s.y, -0.3, 0.3), 1.0 - exp(-dt * 5.0))
+	boat.rotation.z = lerpf(boat.rotation.z, clampf(-s.x - heel, -0.35, 0.35), 1.0 - exp(-dt * 5.0))
+	if aboard:
+		position.y = boat.position.y
 
 
 func _move(dt_days: float) -> void:

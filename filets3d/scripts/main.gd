@@ -10,6 +10,11 @@ var avatars: Array[FisherAvatar] = []
 var _last_t: float = 0.0
 var _label_acc: float = 0.0
 var _shot_pick: int = -1
+var _follow: int = -1            ## pêcheur suivi par la caméra (-1 : aucun)
+var _speed_before: float = 0.0
+var _selected: int = 0           ## pêcheur choisi dans l'interface
+var _ring: MeshInstance3D        ## anneau discret à ses pieds
+var _press := Vector2.ZERO
 
 @onready var sun: DirectionalLight3D = $Sun
 @onready var cam: Camera3D = $Camera3D
@@ -37,6 +42,9 @@ func _ready() -> void:
 	hud.world = world
 	hud.reset_view_requested.connect(func(): cam.call("reset_view"))
 	hud.cinema_requested.connect(func(): cam.call("set_cinema", not cam.get("cinema")))
+	hud.follow_requested.connect(func(id): follow_agent(id) if id >= 0 else stop_follow())
+	hud.agent_selected.connect(func(id): _selected = id)
+	_build_ring()
 	cam.connect("cinema_changed", _on_cinema)
 	cam.set("shot_provider", Callable(self, "_cinema_shot"))
 	atmo.changed_label.connect(hud.set_weather_label)
@@ -50,8 +58,13 @@ func _on_reset() -> void:
 	for a in avatars:
 		a.boat.queue_free()
 		a.net.queue_free()
+		if a.rig != null:
+			a.rig.queue_free()
 		a.queue_free()
 	avatars.clear()
+	stop_follow()
+	atmo.bind(sim.weather)
+	world.bind_run()
 	for f in sim.fishers:
 		var a := FisherAvatar.new()
 		a.name = "Pecheur_" + f.nom
@@ -92,6 +105,93 @@ func _cinema_shot() -> Variant:
 	return at_sea[_shot_pick].boat.global_position
 
 
+## Touche F : suit un pêcheur en mer, au ralenti ; chaque appui passe au suivant.
+func _unhandled_input(e: InputEvent) -> void:
+	if e is InputEventMouseButton and (e as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT and not cam.get("cinema"):
+		var mb := e as InputEventMouseButton
+		if mb.pressed:
+			_press = mb.position
+		elif _press.distance_to(mb.position) < 6.0:
+			_pick(mb.position)
+		return
+	if not (e is InputEventKey and e.pressed and not e.echo):
+		return
+	var kc := (e as InputEventKey).keycode
+	if kc == KEY_F:
+		follow_next()
+	elif kc in [KEY_ESCAPE, KEY_R, KEY_C]:
+		stop_follow()
+
+
+func follow_next() -> void:
+	if avatars.is_empty() or cam.get("cinema"):
+		return
+	for k in range(1, avatars.size() + 1):
+		var i: int = (_follow + k) % avatars.size()
+		var on_water: bool = avatars[i].phase in [FisherAvatar.Phase.ROW_OUT, FisherAvatar.Phase.FISHING]
+		if on_water or k == avatars.size():
+			follow_agent(i)
+			return
+
+
+func follow_agent(i: int) -> void:
+	if i >= avatars.size() or cam.get("cinema"):
+		return
+	if _follow < 0:
+		_speed_before = float(sim.params["speed"])
+		cam.set("distance", 15.0)
+		cam.set("pitch", deg_to_rad(20.0))
+		hud.set_speed(minf(_speed_before, Tuning.SPEED_FOLLOW))
+	_follow = i
+	hud.following = i
+	cam.set("follow", avatars[i])
+	hud.select_agent(i)
+
+
+func _build_ring() -> void:
+	_ring = MeshInstance3D.new()
+	var t := TorusMesh.new()
+	t.inner_radius = 0.92
+	t.outer_radius = 1.05
+	t.rings = 40
+	t.ring_segments = 4
+	_ring.mesh = t
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.albedo_color = Color(UiKit.GOLD, 0.85)
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_ring.material_override = m
+	_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(_ring)
+
+
+## Un clic (sans glisser) sur un pêcheur ou sa barque le choisit.
+func _pick(at: Vector2) -> void:
+	var best := 34.0
+	var who := -1
+	for i in avatars.size():
+		var p: Vector3 = avatars[i].global_position + Vector3(0, 0.9, 0)
+		if cam.is_position_behind(p):
+			continue
+		var d: float = cam.unproject_position(p).distance_to(at)
+		if d < best:
+			best = d
+			who = i
+	if who >= 0:
+		hud.select_agent(who)
+
+
+func stop_follow() -> void:
+	if _follow < 0:
+		return
+	_follow = -1
+	hud.following = -1
+	cam.set("follow", null)
+	hud.set_speed(_speed_before)
+	hud.set_ui_visible(hud.ui_visible)
+	cam.call("reset_view")
+
+
 func _council_goal(a: FisherAvatar, idx_in_group: int, n_group: int) -> Variant:
 	if not sim.started or sim.params["communication"] == "aucune":
 		return null
@@ -116,6 +216,12 @@ func _process(delta: float) -> void:
 	_last_t = sim.time_days
 	for i in avatars.size():
 		avatars[i].step(dt, _council_goal(avatars[i], i, avatars.size()), delta)
+	_ring.visible = _selected < avatars.size() and hud.ui_visible
+	if _ring.visible:
+		var who := avatars[_selected]
+		var big: float = 2.3 if who.phase in [FisherAvatar.Phase.ROW_OUT, FisherAvatar.Phase.FISHING, FisherAvatar.Phase.ROW_BACK] else 0.8
+		_ring.scale = Vector3(big, 0.4, big)
+		_ring.global_position = who.global_position + Vector3(0, 0.12, 0)
 	_label_acc += delta
 	if _label_acc > 0.5:
 		_label_acc = 0.0

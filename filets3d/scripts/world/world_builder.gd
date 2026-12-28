@@ -5,7 +5,7 @@ extends Node3D
 ## feu du conseil, végétation qui bouge au vent et change de couleur avec les saisons.
 
 const MAX_FISH := 220
-const MAX_RINGS := 48
+const MAX_RINGS := 150
 
 var sim: Simulation
 var atmo: Atmosphere
@@ -19,6 +19,7 @@ var reed_mat: ShaderMaterial
 var window_mat: StandardMaterial3D
 var lamp_mat: StandardMaterial3D
 var fish_mm: MultiMesh
+var _fish_node: MultiMeshInstance3D
 var ring_mm: MultiMesh
 var grass_node: MultiMeshInstance3D
 var _fish_data: Array = []          ## [centre, rayon, vitesse, phase, profondeur, saut]
@@ -42,6 +43,12 @@ var _tree_counts: Array[int] = []
 var _shore_d: float = 1.06
 var _last_wl: float = 99.0
 var quality: int = 2
+var fx: LakeFx                      ## gerbes, embruns, brume, éclairs
+var shoals: FishShoals              ## silhouettes de poissons par zone (pêche réaliste)
+var hub: MarketHub                  ## la Halle, ses étals et ceux des villages
+var _still_fish: Array[Node3D] = [] ## poissons décoratifs des étals de village (modèle sans marché)
+var live_market: bool = false       ## marché de village actif
+var live: bool = false              ## pêche réaliste active
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +70,8 @@ uniform vec3 grass_tint : source_color = vec3(1.0);
 uniform float snow = 0.0;
 uniform float dryness = 0.0;
 uniform float water_level = 0.0;
+uniform float cloud_shadow = 0.0;
+uniform vec2 cloud_offset = vec2(0.0);
 varying vec3 wpos;
 varying vec3 wnorm;
 %s
@@ -85,6 +94,7 @@ void fragment() {
 	// Neige sur les surfaces exposées, hors de l'eau
 	float s = snow * smoothstep(0.32, 0.6, n * 0.7 + wnorm.y * 0.55 - 0.15) * smoothstep(0.1, 0.6, wpos.y);
 	c = mix(c, vec3(0.92, 0.94, 0.98), s);
+	c *= 1.0 - cloud_shadow * smoothstep(0.42, 0.68, vnoise(wpos.xz * 0.045 - cloud_offset) * 0.7 + vnoise(wpos.xz * 0.11 - cloud_offset * 1.7) * 0.3);
 	ALBEDO = c;
 	ROUGHNESS = mix(0.95, 0.6, wet);
 }
@@ -107,26 +117,48 @@ uniform float night = 0.0;
 uniform float winter = 0.0;
 uniform sampler2D ripple_a : hint_normal;
 uniform sampler2D ripple_b : hint_normal;
+uniform float chop = 0.0;          // 0 calme plat, 1 tempête
+uniform float foam_scale = 1.0;
+uniform float cloud_shadow = 0.0;
+uniform vec2 cloud_offset = vec2(0.0);
 varying float ell;
+varying float crest;
 varying vec3 wpos;
+//WAVES
+//NOISE
+// Impact de pluie : un anneau qui grandit dans chaque case d'une grille, à un instant tiré au sort
+vec3 rain_ring(vec2 p, float t) {
+	vec2 cell = floor(p);
+	float h = hash(cell);
+	float life = fract(t * (0.8 + 0.4 * h) + h * 17.0);
+	vec2 c = vec2(hash(cell + 3.7), hash(cell + 9.1)) * 0.5 + 0.25;
+	vec2 d = fract(p) - c;
+	float r = length(d);
+	float ring = smoothstep(0.05, 0.0, abs(r - life * 0.42)) * (1.0 - life);
+	return vec3(d / max(r, 0.001) * ring, ring);
+}
 void vertex() {
 	wpos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	vec2 p = wpos.xz;
-	float t = TIME;
-	float a1 = dot(p, vec2(0.35, 0.12)) + t * 1.2;
-	float a2 = dot(p, vec2(-0.18, 0.40)) + t * 1.6;
-	float a3 = dot(p, vec2(0.60, -0.50)) + t * 2.3;
-	VERTEX.y += 0.06 * sin(a1) + 0.04 * sin(a2) + 0.025 * sin(a3);
-	float dx = 0.06 * 0.35 * cos(a1) - 0.04 * 0.18 * cos(a2) + 0.025 * 0.60 * cos(a3);
-	float dz = 0.06 * 0.12 * cos(a1) + 0.04 * 0.40 * cos(a2) - 0.025 * 0.50 * cos(a3);
-	NORMAL = normalize(vec3(-dx, 1.0, -dz));
+	vec3 w = wave_field(wpos.xz);
 	ell = length(vec2(wpos.x / rx, wpos.z / rz));
+	float damp = 1.0 - 0.75 * smoothstep(shore_d - 0.16, shore_d + 0.05, ell);   // les vagues meurent au bord
+	VERTEX.y += w.x * damp;
+	crest = w.x / max(wave_amp, 0.001);
+	NORMAL = normalize(vec3(-w.y * damp, 1.0, -w.z * damp));
 }
 void fragment() {
-	vec2 uv1 = wpos.xz * 0.045 + vec2(TIME * 0.018, TIME * 0.011);
-	vec2 uv2 = wpos.xz * 0.09 - vec2(TIME * 0.015, -TIME * 0.02);
-	NORMAL_MAP = normalize(texture(ripple_a, uv1).rgb + texture(ripple_b, uv2).rgb - vec3(1.0, 1.0, 0.0)) * 0.5 + 0.5;
-	NORMAL_MAP_DEPTH = 0.55 + rain * 0.9;
+	vec2 wd = vec2(cos(wave_angle), sin(wave_angle));
+	float ft = wave_time * (0.6 + chop);
+	vec2 uv1 = wpos.xz * 0.045 - wd * wave_time * 0.022;
+	vec2 uv2 = wpos.xz * 0.09 - vec2(wd.y, -wd.x) * wave_time * 0.014 - wd * wave_time * 0.03;
+	vec3 nm = texture(ripple_a, uv1).rgb + texture(ripple_b, uv2).rgb - vec3(1.0, 1.0, 0.0);
+	if (rain > 0.03) {
+		vec3 r1 = rain_ring(wpos.xz * 1.35, TIME * 1.5);
+		vec3 r2 = rain_ring(wpos.xz * 2.1 + 7.3, TIME * 1.9);
+		nm.xy += (r1.xy + r2.xy * 0.7) * rain * 1.1;
+	}
+	NORMAL_MAP = normalize(nm) * 0.5 + 0.5;
+	NORMAL_MAP_DEPTH = 0.45 + chop * 1.1 + rain * 0.6;
 	float shallowness = smoothstep(shore_d - 0.45, shore_d - 0.02, ell);
 	vec3 c = mix(deep.rgb, shallow.rgb, shallowness);
 	c = mix(c, murky.rgb, murk);
@@ -137,11 +169,18 @@ void fragment() {
 	float band = smoothstep(shore_d - 0.05, shore_d - 0.018, ell) * (1.0 - smoothstep(shore_d - 0.004, shore_d + 0.03, ell));
 	float fn = texture(ripple_a, wpos.xz * 0.21 + vec2(TIME * 0.03, 0.0)).r;
 	float foam = band * smoothstep(0.42, 0.62, fn + 0.18 * sin(TIME * 1.4 + ell * 90.0));
+	// Moutons : l'écume casse sur les crêtes quand le vent forcit, étirée dans son sens
+	vec2 fp = vec2(dot(wpos.xz, wd) * 0.9 - ft, dot(wpos.xz, vec2(-wd.y, wd.x)) * 0.35);
+	float streak = vnoise(fp * 1.3) * 0.6 + vnoise(fp * 3.7 + 4.0) * 0.4;
+	float caps = smoothstep(0.42, 0.85, crest) * smoothstep(0.30, 0.85, chop) * smoothstep(0.42, 0.68, streak);
+	foam = clamp(foam * (1.0 + chop) + caps * 0.9 * foam_scale, 0.0, 1.0);
+	float shade = cloud_shadow * smoothstep(0.42, 0.68, vnoise(wpos.xz * 0.045 - cloud_offset) * 0.7 + vnoise(wpos.xz * 0.11 - cloud_offset * 1.7) * 0.3);
 	c = mix(c, vec3(0.93, 0.96, 0.98) * (1.0 - night * 0.75), foam * 0.85);
+	c *= 1.0 - shade;
 	ALBEDO = c;
-	ROUGHNESS = 0.04 + rain * 0.2;
-	SPECULAR = 0.65;
-	ALPHA = clamp(0.66 - shallowness * 0.14 + fres * 0.3 + foam, 0.0, 1.0);
+	ROUGHNESS = 0.04 + rain * 0.16 + chop * 0.22 + foam * 0.4;
+	SPECULAR = 0.65 - chop * 0.2;
+	ALPHA = clamp(0.60 - shallowness * 0.14 + murk * 0.30 + fres * 0.3 + foam, 0.0, 1.0);
 }
 """
 
@@ -195,6 +234,30 @@ func build(s: Simulation, a: Atmosphere) -> void:
 	_build_fish()
 	_build_rings()
 	_build_birds()
+	fx = LakeFx.new()
+	fx.name = "Effets"
+	add_child(fx)
+	fx.build(self, atmo)
+	shoals = FishShoals.new()
+	add_child(shoals)
+	shoals.build(fish_mm.mesh)
+	hub = MarketHub.new()
+	hub.name = "Halle"
+	add_child(hub)
+	hub.build(self)
+	bind_run()
+
+
+## À chaque nouvelle partie : rebranche les effets sur la météo et la pêche du moment (ou les coupe).
+func bind_run() -> void:
+	live = sim.fishing != null
+	fx.bind(sim.weather, sim.fishing)
+	shoals.bind(sim.lake as LakeEcology, sim.fishing)
+	_fish_node.visible = not live
+	live_market = sim.halle != null
+	hub.bind_run(sim.halle, sim.trade)
+	for n in _still_fish:
+		n.visible = not live_market
 
 
 # ---------------------------------------------------------------------------
@@ -246,14 +309,16 @@ func _shader_mat(code: String) -> ShaderMaterial:
 	return m
 
 
-func _label(text: String, pos: Vector3, col: Color, font_size: int = 64, pixel: float = 0.012) -> Label3D:
+func _label(text: String, pos: Vector3, col: Color, font_size: int = 64) -> Label3D:
 	var l := Label3D.new()
 	l.text = text
 	l.position = pos
 	l.modulate = col
-	l.font_size = font_size
-	l.pixel_size = pixel
-	l.outline_size = 14
+	# Taille constante à l'écran : lisible de près comme de loin
+	l.font_size = font_size / 2
+	l.fixed_size = true
+	l.pixel_size = 0.00052
+	l.outline_size = 9
 	l.outline_modulate = Color(0.05, 0.08, 0.1, 0.9)
 	l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	l.no_depth_test = true
@@ -327,9 +392,16 @@ func _seg_dist(x: float, z: float, a: Vector3, b: Vector3) -> float:
 func _build_terrain() -> void:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var n := 150
 	var half: float = Geo.TERRAIN_HALF
-	var step: float = half * 2.0 / n
+	# Maille fine au centre, puis de plus en plus large : le plateau continue jusqu'à l'horizon
+	var axis: Array[float] = []
+	for i in 151:
+		axis.append(-half + i * half * 2.0 / 150)
+	for i in 11:
+		var far_: float = half + 2.0 * (pow(1.5, i + 1) - 1.0) / 0.5
+		axis.push_front(-far_)
+		axis.append(far_)
+	var n := axis.size() - 1
 	var sand := Color(0.84, 0.76, 0.55)
 	var mud := Color(0.40, 0.34, 0.24)
 	var grass := Color(0.36, 0.56, 0.27)
@@ -345,9 +417,9 @@ func _build_terrain() -> void:
 	for j in n + 1:
 		var row: Array = []
 		for i in n + 1:
-			var x: float = -half + i * step
-			var z: float = -half + j * step
-			var h: float = Geo.height(x, z)
+			var x: float = axis[i]
+			var z: float = axis[j]
+			var h: float = Geo.height(clampf(x, -half, half), clampf(z, -half, half))
 			var d: float = Geo.ell_d(x, z)
 			var col: Color
 			var g := 0.0
@@ -413,10 +485,10 @@ func _build_water() -> void:
 	water.name = "Lac"
 	var pm := PlaneMesh.new()
 	pm.size = Vector2(Geo.RX * 2.6, Geo.RZ * 2.6)
-	pm.subdivide_width = 80
-	pm.subdivide_depth = 60
+	pm.subdivide_width = 128
+	pm.subdivide_depth = 96
 	water.mesh = pm
-	water_mat = _shader_mat(WATER_SHADER)
+	water_mat = _shader_mat(WATER_SHADER.replace("//WAVES", WaveField.shader_code()).replace("//NOISE", NOISE_FN))
 	water_mat.set_shader_parameter("ripple_a", _normal_noise(3, 0.02))
 	water_mat.set_shader_parameter("ripple_b", _normal_noise(9, 0.035))
 	water_mat.set_shader_parameter("rx", Geo.RX)
@@ -509,7 +581,7 @@ func _build_village(i: int) -> void:
 	cyl(root, 0.07, 0.09, 5.0, center + Vector3(0, 2.5, 0), Color(0.5, 0.4, 0.3))
 	var flag := box(root, Vector3(1.6, 0.9, 0.05), center + Vector3(0.85, 4.4, 0), col)
 	flag.name = "Drapeau"
-	var lbl := _label(sim.HAMLETS[i].to_upper(), center + Vector3(0, 6.6, 0), col.lightened(0.25), 72, 0.013)
+	var lbl := _label(sim.HAMLETS[i].to_upper(), center + Vector3(0, 6.6, 0), col.lightened(0.55), 60)
 	village_labels.append(lbl)
 	# Ponton : de la berge vers le large, planches et pieux
 	var base := Geo.ring(a, 1.07)
@@ -573,6 +645,7 @@ func _build_village(i: int) -> void:
 	for k in 5:
 		var fish := box(stall, Vector3(0.12, 0.08, 0.38), Vector3(-0.7 + k * 0.35, 1.04, 0), Color(0.75, 0.78, 0.8))
 		fish.rotation.y = 0.3 * (k % 2)
+		_still_fish.append(fish)
 	# Séchoir à poissons
 	var rk := Node3D.new()
 	rk.position = Geo.on_ground(Geo.ring(a - 0.17, Geo.VILLAGE_D - 0.04))
@@ -656,7 +729,7 @@ func _build_elder() -> void:
 	fire.color_ramp = g
 	fire.position = Vector3(0, 0.25, 5.2)
 	root.add_child(fire)
-	elder_label = _label("Maison de l'ancien", p + Vector3(0, 6.6, 0), Color(0.95, 0.88, 0.75), 56, 0.012)
+	elder_label = _label("Maison de l'ancien", p + Vector3(0, 6.6, 0), Color(0.95, 0.88, 0.75), 50)
 
 
 func council_spot(slot: int, total: int) -> Vector3:
@@ -685,6 +758,10 @@ func _avoid_points() -> Array[Vector3]:
 		avoid.append(Geo.ring(Geo.VILLAGE_ANGLES[i], 1.1))
 	avoid.append(Geo.elder_pos())
 	avoid.append(fire_pos())
+	for x in [-10.0, -5.0, 0.0, 5.0, 10.0]:
+		avoid.append(Geo.market_point(x, -4.0))
+		avoid.append(Geo.market_point(x, 2.0))
+	avoid.append(Geo.market_point(0.0, -9.0))
 	return avoid
 
 
@@ -932,6 +1009,7 @@ func _build_fish() -> void:
 		fish_mm.set_instance_color(i, silver.lerp(perch, r.randf()).lerp(orange, 0.35 if r.randf() < 0.2 else 0.0))
 	var mmi := MultiMeshInstance3D.new()
 	mmi.name = "Poissons"
+	_fish_node = mmi
 	mmi.multimesh = fish_mm
 	var m := StandardMaterial3D.new()
 	m.vertex_color_use_as_albedo = true
@@ -970,7 +1048,7 @@ func _build_rings() -> void:
 
 
 func splash(p: Vector3, big: bool = false) -> void:
-	_rings[_ring_next] = [Vector3(p.x, Geo.water_level + 0.08, p.z), 0.0 if big else 0.35]
+	_rings[_ring_next] = [Vector3(p.x, Geo.water_level + 0.08, p.z), 0.0 if big else 0.75]
 	_ring_next = (_ring_next + 1) % MAX_RINGS
 
 
@@ -1014,6 +1092,7 @@ func _build_birds() -> void:
 
 func apply_quality(q: int) -> void:
 	quality = clampi(q, 0, 2)
+	fx.quality = quality
 	var frac: float = [0.45, 0.75, 1.0][quality]
 	for k in _tree_mms.size():
 		_tree_mms[k].visible_instance_count = int(_tree_counts[k] * frac)
@@ -1043,11 +1122,21 @@ func _process(delta: float) -> void:
 	# Saisons et lumières
 	var night: float = atmo.night
 	_apply_season()
+	var storm_amp: float = float(Tuning.FX["vague_min"]) + float(Tuning.FX["vague"]) * atmo.wave
+	WaveField.advance(delta, storm_amp if live else 0.11, atmo.wind_angle)
+	water_mat.set_shader_parameter("wave_amp", WaveField.amp)
+	water_mat.set_shader_parameter("wave_angle", WaveField.angle)
+	water_mat.set_shader_parameter("wave_time", WaveField.time)
+	water_mat.set_shader_parameter("chop", atmo.wave)
+	water_mat.set_shader_parameter("foam_scale", Tuning.FX["ecume"])
+	for m in [water_mat, terrain_mat]:
+		m.set_shader_parameter("cloud_shadow", atmo.cloud_shadow)
+		m.set_shader_parameter("cloud_offset", atmo.cloud_offset)
 	water_mat.set_shader_parameter("sky_horizon", atmo.horizon_color)
 	water_mat.set_shader_parameter("sky_zenith", atmo.zenith_color)
 	water_mat.set_shader_parameter("rain", atmo.rain_amount)
 	water_mat.set_shader_parameter("night", night)
-	water_mat.set_shader_parameter("murk", clampf(1.0 - ratio * 2.4, 0.0, 0.85))
+	water_mat.set_shader_parameter("murk", clampf(maxf(1.0 - ratio * 2.4, atmo.turbidity * 0.85), 0.0, 0.85))
 	var dusk: float = clampf(night * 1.2 + (0.3 if atmo.day_frac > 0.76 else 0.0) + atmo.rain_amount * 0.3, 0.0, 1.0)
 	window_mat.emission_energy_multiplier = 2.4 * dusk
 	lamp_mat.emission_energy_multiplier = 0.2 + 3.0 * dusk
@@ -1066,7 +1155,7 @@ func _process(delta: float) -> void:
 		elder_label.text = want_label
 	elder_light.light_energy = lerpf(elder_light.light_energy, (2.6 + sin(t * 9.0) * 0.25 + sin(t * 23.0) * 0.15) * fire_level, 0.15)
 	# Poissons : leur nombre suit le stock ; certains sautent et laissent des ronds
-	var n: int = int(round(ratio * MAX_FISH))
+	var n: int = 0 if live else int(round(ratio * MAX_FISH))
 	fish_mm.visible_instance_count = n
 	for i in n:
 		var fd: Array = _fish_data[i]
@@ -1089,7 +1178,7 @@ func _process(delta: float) -> void:
 		var basis := Basis.looking_at(tangent.normalized(), Vector3.UP).rotated(Basis.looking_at(tangent.normalized(), Vector3.UP).x, pitch).scaled(Vector3(1.9, 1.9, 1.9))
 		fish_mm.set_instance_transform(i, Transform3D(basis, p))
 	# Pluie : gouttes qui font des ronds sur l'eau
-	if atmo.rain_amount > 0.3:
+	if atmo.rain_amount > 0.3 and not live:
 		_rain_acc += delta * 18.0 * atmo.rain_amount
 		while _rain_acc > 1.0:
 			_rain_acc -= 1.0
@@ -1102,7 +1191,9 @@ func _process(delta: float) -> void:
 			ring_mm.set_instance_transform(i, Transform3D(Basis().scaled(Vector3(0.001, 0.001, 0.001)), Vector3(0, -50, 0)))
 			continue
 		var s: float = 0.2 + age * 1.3
-		ring_mm.set_instance_transform(i, Transform3D(Basis().scaled(Vector3(s, 0.05, s)), rg[0]))
+		var at: Vector3 = rg[0]
+		at.y = wl + 0.05 + WaveField.height(at.x, at.z)
+		ring_mm.set_instance_transform(i, Transform3D(Basis().scaled(Vector3(s, 0.05, s)), at))
 		ring_mm.set_instance_color(i, Color(0.9, 0.95, 1.0, (1.0 - age / 1.6) * 0.55 * (1.0 - night * 0.6)))
 	# Oiseaux : absents la nuit et sous la pluie
 	var show_birds: bool = night < 0.5 and atmo.rain_amount < 0.5 and quality >= 1
@@ -1148,7 +1239,7 @@ func _apply_season() -> void:
 	reed_mat.set_shader_parameter("leaf", rc)
 	grass_mat.set_shader_parameter("leaf", Color(0.36 * gt.x, 0.58 * gt.y, 0.27 * gt.z).lerp(Color(0.6, 0.55, 0.32), atmo.dryness * 0.6))
 	grass_mat.set_shader_parameter("snow", snow)
-	var wind: float = 1.0 + atmo.rain_amount * 1.2
+	var wind: float = 0.7 + atmo.wind_speed * 0.32 if live else 1.0 + atmo.rain_amount * 1.2
 	for m in [leaf_mat, pine_mat]:
 		m.set_shader_parameter("sway", wind)
 	water_mat.set_shader_parameter("winter", snow)
@@ -1156,13 +1247,13 @@ func _apply_season() -> void:
 
 func update_village_labels() -> void:
 	for i in village_labels.size():
-		var n := 0
 		var kg := 0.0
 		for f in sim.fishers:
 			if f.village_index == i:
-				n += 1
 				kg += f.actual_today
-		var txt := "%s\n%d pêcheur%s · %d kg aujourd'hui" % [sim.HAMLETS[i].to_upper(), n, "s" if n > 1 else "", int(kg)]
+		var txt := sim.HAMLETS[i].to_upper()
+		if kg >= 1.0:
+			txt += "\n%d kg" % int(kg)
 		if bool(sim.params["use_llm"]):
 			txt += "\nIA : " + sim.llm.label(str(sim.llm.assignment.get(sim.HAMLETS[i], LLMClient.HEURISTIC)))
 		village_labels[i].text = txt

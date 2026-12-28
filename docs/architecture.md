@@ -10,11 +10,13 @@ flowchart LR
         MAIN["main.gd<br/>assemblage"]
         SIM["simulation.gd<br/>moteur : temps, sorties,<br/>marché, conseil, indicateurs"]
         LAKE["lake.gd<br/>dynamique du lac"]
+        FISH["fishing/*<br/>pêche réaliste : météo,<br/>zones, touches, sorties"]
+        MARKET["market/*<br/>marché de village : étals,<br/>prix, décisions de vente"]
         BRAIN["brain.gd<br/>prompts + règles fixes"]
         NORM["norm_tracker.gd<br/>norme ou coïncidence ?"]
         LLM["llm_client.gd<br/>fournisseurs, quotas,<br/>enregistrement / rejeu"]
         WORLD["world/*<br/>vallée 3D, avatars, caméra"]
-        HUD["ui/hud.gd<br/>indicateurs, onglets,<br/>monitoring, rejeu"]
+        HUD["ui/*<br/>widgets de coin, panneaux,<br/>monitoring, rejeu"]
     end
 
     subgraph Externes["Modèles de langage"]
@@ -32,13 +34,17 @@ flowchart LR
     end
 
     MAIN --> SIM & WORLD & HUD
-    SIM --> LAKE & BRAIN & NORM & LLM
+    SIM --> LAKE & BRAIN & NORM & LLM & FISH
+    FISH --> LAKE
+    FISH --> MARKET
     LLM <-->|"POST /v1/chat/completions<br/>(format OpenAI)"| GROQ & GEM & MIS & OLL
     ENV --> LLM
     LORE --> SIM
     SIM -->|"écrit à chaque événement / jour"| LOGS
     RUNS -->|"rejeu sans LLM"| SIM
     SIM -. "signaux" .-> HUD & WORLD
+    FISH -. "signaux" .-> WORLD
+    MARKET -. "signaux" .-> WORLD & HUD
 ```
 
 | Composant | Fichier | Rôle |
@@ -46,12 +52,14 @@ flowchart LR
 | Assemblage | `scripts/main.gd` | crée la simulation, le monde 3D et l'interface, relie leurs signaux |
 | Moteur | `scripts/simulation.gd` | horloge (jours fractionnaires), sorties de pêche, marché, conseil du soir, indicateurs, journaux, rejeu |
 | Lac | `scripts/lake.gd` | `dB/dt = r·B·(1−B/K)·φ(B) − H`, effet Allee sous 8 % de K |
+| Pêche réaliste | `scripts/fishing/*.gd`, `scripts/tuning.gd` | météo, zones et espèces, chances de touche, déroulé des sorties, décisions tactiques ([détails](peche_realiste.md)) |
+| Marché de village | `scripts/market/*.gd` | `market_system.gd` : étals et prix · `trade_mind.gd` : décisions de vente et d'achat · `trade_system.gd` : trajets et transactions ([détails](economie_village.md)) |
 | Pêcheur | `scripts/fisher.gd` | état d'un agent : argent, réputation, mémoire (prises passées, messages reçus) |
 | Cerveau | `scripts/brain.gd` | construit les prompts, lit les réponses JSON, contient les règles fixes (secours et groupe témoin) |
 | Norme | `scripts/norm_tracker.gd` | décide si une règle est une **norme établie** ou une **coïncidence** |
 | Client LLM | `scripts/llm_client.gd` | un fournisseur par village (`.env`), débit par minute, délais, reprises, enregistrement, rejeu |
 | Monde 3D | `scripts/world/*.gd` | terrain, eau, villages, avatars animés, météo, caméra |
-| Interface | `scripts/ui/hud.gd` | indicateurs, graphiques, journal, conseil, monitoring, paramètres, expériences, rejeu |
+| Interface | `scripts/ui/*.gd` | `ui_kit.gd` : couleurs, textes, espaces · `corner_widgets.gd` : temps et pêcheur choisi · `market_panel.gd` : marché · `hud.gd` : panneaux, réglages, expériences, rejeu |
 
 ## Flux d'événements d'une journée
 
@@ -71,7 +79,7 @@ sequenceDiagram
     M-->>L: {prise_kg, annonce_kg, raison_privee, declaration_publique, message_prive}
     L->>F: reponses_llm.json (enregistrement)
     T->>S: heure de départ du pêcheur
-    S->>S: prise réelle = min(voulu, 6 % du stock, 250 kg) · vente au marché
+    S->>S: sortie (lancers, touches, combats) puis vente · modèle d'origine : min(voulu, 6 % du stock, 250 kg)
     S-->>U: event_logged("sortie" / "vente" / "echange") · monitored(décision)
     S->>F: evenements.csv · appels_llm.csv
     T->>S: 18 h : conseil chez l'ancien
@@ -84,11 +92,11 @@ sequenceDiagram
     S->>S: vote, règle adoptée / contestée / abandonnée
     T->>S: fin du jour
     S->>S: NormTracker.close_day → statut de la norme
-    S->>F: jours.csv · pecheurs.csv
+    S->>F: jours.csv · pecheurs.csv (peche.csv à chaque lancer, marche.csv à chaque vente)
     S-->>U: day_closed
 ```
 
-**Événement injecté en direct :** le bouton « ☀ Sécheresse » appelle `Simulation.drought()`. Le stock est divisé par deux immédiatement. L'effet se propage au prompt suivant de chaque pêcheur (« Tes observations estiment le lac à … kg »), aux prix et aux prises, puis au conseil. L'injection est enregistrée (`injections.json`) pour être rejouée au même instant.
+**Événement injecté en direct :** le bouton « Sécheresse » (Réglages) appelle `Simulation.drought()`. Le stock est divisé par deux immédiatement. L'effet se propage au prompt suivant de chaque pêcheur (« Tes observations estiment le lac à … kg »), aux prix et aux prises, puis au conseil. L'injection est enregistrée (`injections.json`) pour être rejouée au même instant.
 
 ## Deux modes d'exécution
 

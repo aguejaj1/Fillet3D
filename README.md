@@ -13,6 +13,8 @@ Quatre hameaux (Ostrel, Bramois, Tilque, Hennad) se partagent le seul lac d'une 
 | [docs/choix_techniques.md](docs/choix_techniques.md) | choix techniques : options, décision, mesures |
 | [docs/contrat_evenements.md](docs/contrat_evenements.md) | contrat d'événements : signaux, types d'événements, schémas des messages |
 | [docs/corpus.md](docs/corpus.md) et [filets3d/data/lore.json](filets3d/data/lore.json) | corpus fictif du monde |
+| [docs/peche_realiste.md](docs/peche_realiste.md) | modèle de pêche du jeu : météo, zones, touches, matériel, décisions, réglages |
+| [docs/economie_village.md](docs/economie_village.md) | marché de village : étals, prix, décisions de vente, dépenses |
 | [filets3d/runs/](filets3d/runs/) | run enregistré, rejouable sans LLM |
 | [filets3d/LISEZMOI.md](filets3d/LISEZMOI.md) | guide d'utilisation détaillé (commandes, écrans, monitoring) |
 
@@ -36,23 +38,25 @@ godot --path .                 # ouvre la simulation 3D
 
 Ou, dans Godot : **Importer** → `filets3d/project.godot` → **Importer et éditer** → **F5**.
 
-Dans la simulation : choisissez un scénario en haut à gauche (A, B ou C), puis **▶ Démarrer**. **Espace** met en pause, **H** masque l'interface, **C** active le mode cinéma.
+Dans la simulation : choisissez un scénario en bas à droite (A, B ou C), puis **▶ Démarrer**. La barre en haut à droite ouvre les panneaux (touches **1** à **7**). Un clic sur un pêcheur le choisit. **Espace** met en pause, **F** suit un pêcheur, **H** masque l'interface, **C** active le mode cinéma.
 
 ## 3. Choisir les paramètres d'un run
 
-Tout se règle dans l'onglet **Paramètres** (panneau de droite), puis **Appliquer et réinitialiser**.
+Tout se règle dans le panneau **Réglages**, puis **Appliquer et réinitialiser**.
 
 | Réglage | Où | Valeurs |
 |---|---|---|
 | **Nombre d'agents** | « Pêcheurs par village (×4 villages) » | 1 à 4 par village, soit **4 à 16 pêcheurs** |
 | Part d'opportunistes | « Part de pêcheurs opportunistes » | 0 à 1 |
-| Scénario / institutions | liste du haut, « Communication », « Prises visibles » | A : pas de communication · B : conseil + prises visibles · C : conseil + prises cachées |
+| Scénario / institutions | liste en bas à droite, « Communication », « Prises visibles » | A : pas de communication · B : conseil + prises visibles · C : conseil + prises cachées |
 | **Mode d'exécution** | case « Temps continu » | **décochée = synchrone** : l'horloge attend chaque réponse (exact, rejouable) · **cochée = asynchrone** : l'horloge n'attend pas, une décision peut porter sur un lac qui a changé (décalage mesuré) |
 | **Modèles** | case « Pêcheurs pilotés par des LLM » + fichier `.env` | un fournisseur par village (ci-dessous) |
 | Fréquence du conseil | « Conseil tous les N jours » | 1 à 10 |
 | Aide au calcul | case « Aide au calcul » | donne aux LLM la prise durable calculée (tragédie ou erreur de calcul ?) |
+| Modèle de pêche | case « Pêche réaliste » | cochée (défaut) : météo, zones, touches incertaines, matériel · décochée : modèle d'origine, celui du rapport ([détails](docs/peche_realiste.md)) |
+| Marché | case « Marché de village » | cochée (défaut) : vente à la Halle, prix variables, matériel à acheter · décochée : vente immédiate au retour ([détails](docs/economie_village.md)) |
 | Graine | « Graine aléatoire » | même graine = même partie |
-| Choc en direct | bouton **☀ Sécheresse** | divise le stock par deux |
+| Choc en direct | **Réglages** → **Sécheresse** | divise le stock par deux |
 
 ### Choisir les modèles (`.env`)
 
@@ -88,7 +92,7 @@ Sur une machine dont la carte graphique est puissante, `OLLAMA_MODEL=llama3.2:3b
 
 ## 4. Rejouer le run enregistré (sans LLM)
 
-**Dans la simulation :** onglet **Expériences** → « Rejouer un run enregistré » → choisir `[livré] rendu-final-c42` → **▶ Rejouer** → **▶ Démarrer**. Le bandeau du haut affiche « ▶ REJEU (sans LLM) ». Aucune clé n'est nécessaire.
+**Dans la simulation :** **Étude** → **Expériences** → « Rejouer un run enregistré » → choisir `[livré] rendu-final-c42` → **▶ Rejouer** → **▶ Démarrer**. Le widget en haut à gauche affiche « Rejeu sans LLM ». Aucune clé n'est nécessaire.
 
 **Sans affichage**, avec comparaison jour par jour au run enregistré :
 
@@ -110,7 +114,9 @@ Le run est copié dans `filets3d/runs/mon-run/`. Chaque partie jouée dans l'int
 
 ```bash
 cd filets3d
-godot --headless --path . --script res://tests/run_headless.gd -- 80 3   # compare A, B, C (règles fixes, 3 graines)
+godot --headless --path . --script res://tests/run_headless.gd -- 80 3   # compare A, B, C (règles fixes, 3 graines, modèle du rapport)
+godot --headless --path . --script res://tests/run_headless.gd -- 80 3 realiste   # même comparaison, pêche réaliste et marché
+godot --headless --path . --script res://tests/test_peche.gd             # tests de la pêche réaliste et du marché
 godot --path . --script res://tests/test_interface.gd                   # test de l'interface
 ```
 
@@ -127,6 +133,9 @@ filets3d/                    projet Godot
   scenes/main.tscn
   scripts/simulation.gd      moteur : temps, sorties, marché, conseil, indicateurs, journaux, rejeu
   scripts/lake.gd            dynamique du lac (logistique + effet Allee)
+  scripts/tuning.gd          tous les réglages de la pêche réaliste
+  scripts/fishing/           pêche réaliste : météo, zones, touches, sorties, décisions
+  scripts/market/            marché de village : étals, prix, ventes et achats
   scripts/brain.gd           prompts des LLM et règles fixes
   scripts/norm_tracker.gd    norme établie ou simple coïncidence
   scripts/llm_client.gd      fournisseurs LLM, quotas, enregistrement, rejeu

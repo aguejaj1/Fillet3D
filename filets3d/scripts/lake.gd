@@ -31,6 +31,16 @@ func take(amount: float) -> float:
 	return got
 
 
+## Choc extérieur (sécheresse) : multiplie le stock.
+func shock(factor: float) -> void:
+	stock *= factor
+
+
+## Croissance instantanée du lac tel qu'il est (kg/jour).
+func growth_now() -> float:
+	return growth(stock)
+
+
 ## Rendement maximal durable (atteint à mi-capacité).
 func msy() -> float:
 	return regen_rate * capacity / 4.0

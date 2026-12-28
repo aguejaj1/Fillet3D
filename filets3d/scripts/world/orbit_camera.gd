@@ -9,11 +9,12 @@ signal cinema_changed(on: bool)
 var target := Vector3(0, 0, 3)
 var yaw: float = 0.0
 var pitch: float = deg_to_rad(50.0)
-var distance: float = 106.0
+var distance: float = DEFAULT_DIST
 var _drag: int = 0
 ## Décalage de cadrage (fraction de la distance) pour centrer le lac dans la zone libre entre les panneaux.
-var frame_offset := Vector2(0.04, -0.088)
+var frame_offset := Vector2.ZERO
 
+var follow: Node3D                    ## barque ou pêcheur suivi (touche F)
 var cinema: bool = false
 var shot_provider: Callable          ## renvoie un point d'intérêt (Vector3) ou null
 var _shot_t: float = 0.0
@@ -24,7 +25,7 @@ var _goal_pitch: float = 0.6
 
 const DEFAULT_TARGET := Vector3(0, 0, 3)
 const DEFAULT_PITCH := 50.0
-const DEFAULT_DIST := 106.0
+const DEFAULT_DIST := 88.0
 
 
 func _ready() -> void:
@@ -61,6 +62,10 @@ func _apply() -> void:
 
 
 func _process(delta: float) -> void:
+	if follow != null and is_instance_valid(follow) and not cinema:
+		target = target.lerp(follow.global_position + Vector3(0, 1.4, 0), 1.0 - exp(-delta * 5.0))
+		_apply()
+		return
 	if not cinema:
 		return
 	_shot_t -= delta

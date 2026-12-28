@@ -10,6 +10,8 @@ const VILLAGE_ANGLES: Array[float] = [-PI / 2.0, 0.0, PI / 2.0, PI]  ## Ostrel N
 const VILLAGE_COLORS: Array[Color] = [Color("d9534f"), Color("3d7fd9"), Color("e3b23c"), Color("4caf6a")]
 const ELDER_ANGLE := PI * 0.75
 const ELDER_D := 1.5
+const MARKET_ANGLE := PI * 0.25      ## la Halle de Vellmor, au sud-est, à l'écart des villages
+const MARKET_D := 1.40
 const DECK_Y := 0.45
 const TERRAIN_HALF := 70.0
 
@@ -50,6 +52,36 @@ static func elder_pos() -> Vector3:
 	return p
 
 
+## Repère de la place : x le long de la rive, z vers les terres.
+static func market_point(along: float, inland: float) -> Vector3:
+	var c := ring(MARKET_ANGLE, MARKET_D)
+	var out := Vector3(cos(MARKET_ANGLE) * RZ, 0.0, sin(MARKET_ANGLE) * RX).normalized()
+	return c + out * inland + Vector3(-out.z, 0.0, out.x) * along
+
+
+## Où accoste la barque d'un pêcheur devant la Halle.
+static func market_berth(id: int) -> Vector3:
+	var side: float = 1.0 if id % 2 == 0 else -1.0
+	return market_point(side * 1.7, -17.5 + 1.3 * float((id / 2) % 6))
+
+
+## Où se tient le client de chaque étal (indices de Tuning.STALLS, puis comptoir et auberge).
+static func stall_spot(stall: int, id: int = 0) -> Vector3:
+	var shift: float = (fposmod(float(id) * 0.382, 1.0) - 0.5) * 2.6
+	match stall:
+		0:
+			return market_point(-4.6 + shift, 1.2)
+		1:
+			return market_point(0.0 + shift, 2.2)
+		2:
+			return market_point(4.6 + shift, 1.2)
+		Tuning.SHOP:
+			return market_point(-7.0, -1.6 + shift)
+		Tuning.INN:
+			return market_point(7.6, -1.6 + shift)
+	return ring(VILLAGE_ANGLES[stall - Tuning.VILLAGE_STALL] + 0.16, VILLAGE_D - 0.10) + Vector3(shift, 0.0, 0.0)
+
+
 static func _smooth(e0: float, e1: float, x: float) -> float:
 	var t: float = clampf((x - e0) / (e1 - e0), 0.0, 1.0)
 	return t * t * (3.0 - 2.0 * t)
@@ -70,6 +102,7 @@ static func height(x: float, z: float) -> float:
 	for a in VILLAGE_ANGLES:
 		flats.append(ring(a, VILLAGE_D + 0.08))
 	flats.append(ring(ELDER_ANGLE, ELDER_D))
+	flats.append(ring(MARKET_ANGLE, MARKET_D))
 	for c in flats:
 		var dist: float = Vector2(x - c.x, z - c.z).length()
 		var w: float = 1.0 - _smooth(7.0, 11.0, dist)

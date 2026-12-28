@@ -1,7 +1,8 @@
 class_name Atmosphere
 extends Node3D
-## Ciel, lumière, météo et saisons. Tout est visuel : rien ici ne modifie le modèle (lac, pêcheurs, conseil),
-## sauf l'affichage de la sécheresse, qui suit les sécheresses déclenchées dans la simulation.
+## Ciel, lumière, météo et saisons. Tout est visuel : rien ici ne modifie le modèle (lac, pêcheurs, conseil).
+## En pêche réaliste, le temps qu'il fait vient de WeatherSystem (signal `sampled`) ; avec le modèle d'origine,
+## il est tiré ici chaque jour et purement décoratif.
 ##
 ## - Cycle jour/nuit calé sur l'heure simulée (aube vers 5 h, crépuscule vers 20 h, lune et étoiles la nuit).
 ## - Météo tirée chaque jour (beau, nuageux, pluie, brume du matin), ou forcée depuis les Paramètres.
@@ -40,6 +41,15 @@ var water_level: float = 0.0
 var horizon_color := Color(0.7, 0.82, 0.92)
 var zenith_color := Color(0.22, 0.45, 0.85)
 var _weather_day: int = -999
+var live: Dictionary = {}             ## dernier relevé de WeatherSystem (vide avec le modèle d'origine)
+var wind_speed: float = 3.0
+var wind_angle: float = 0.35
+var wave: float = 0.1
+var turbidity: float = 0.0
+var cloud_shadow: float = 0.0
+var cloud_offset := Vector2.ZERO
+var _cloud_drift := Vector2.ZERO
+var _flash: float = 0.0
 var _label_cache: String = ""
 
 const SKY_SHADER := """
@@ -52,6 +62,8 @@ uniform vec3 cloud_color : source_color = vec3(1.0);
 uniform float stars = 0.0;
 uniform float disk_size = 0.03;
 uniform float time_offset = 0.0;
+uniform vec2 cloud_drift = vec2(0.0);
+uniform float flash = 0.0;
 
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float vnoise(vec2 p) {
@@ -89,11 +101,11 @@ void sky() {
 	}
 	// Nuages
 	if (h > 0.0) {
-		vec2 uv = d.xz / (h + 0.12) * 1.6 + vec2(TIME * 0.012 + time_offset, TIME * 0.004);
+		vec2 uv = d.xz / (h + 0.12) * 1.6 + vec2(TIME * 0.004 + time_offset, 0.0) - cloud_drift;
 		float n = fbm(uv);
 		float c = smoothstep(1.0 - cloud_cover - 0.05, 1.05 - cloud_cover * 0.6, n);
 		c *= smoothstep(0.0, 0.18, h);
-		col = mix(col, cloud_color * (0.75 + 0.35 * n), c * 0.92);
+		col = mix(col, cloud_color * (0.75 + 0.35 * n) * (1.0 + flash * 1.5), c * 0.92);
 	}
 	COLOR = col;
 }
@@ -129,6 +141,47 @@ func setup(s: Simulation, sun_light: DirectionalLight3D, environment: Environmen
 	sun.directional_shadow_max_distance = 200.0
 	_build_precipitation()
 	apply_quality(quality)
+
+
+## Branche le ciel sur la météo de la partie (null : modèle d'origine).
+func bind(w: WeatherSystem) -> void:
+	live = {}
+	if w == null:
+		wave = 0.1
+		turbidity = 0.0
+		cloud_shadow = 0.0
+		wind_angle = 0.35
+		wind_speed = 3.0
+		return
+	live = w.snapshot()
+	w.sampled.connect(func(s): live = s)
+
+
+## Éclair : la vallée s'illumine un instant.
+func flash(strength: float) -> void:
+	_flash = strength
+
+
+## Le ciel suit la simulation, lissé en temps réel pour rester fluide même en accéléré.
+func _follow_live(delta: float) -> void:
+	var k: float = 1.0 - exp(-delta * 1.8)
+	rain_amount = lerpf(rain_amount, live["pluie"], k)
+	cloud_cover = lerpf(cloud_cover, live["nuages"], k)
+	mist = lerpf(mist, live["brume"], k)
+	wave = lerpf(wave, live["vague"], k)
+	turbidity = lerpf(turbidity, live["trouble"], k)
+	wind_speed = lerpf(wind_speed, live["vent"], k)
+	wind_angle = lerp_angle(wind_angle, live["vent_dir"], 1.0 - exp(-delta * 0.35))
+	var dir := Vector2(cos(wind_angle), sin(wind_angle)) * (0.4 + wind_speed * 0.25)
+	cloud_offset += dir * delta * 0.05
+	_cloud_drift += dir * delta * 0.012
+	cloud_shadow = float(Tuning.FX["ombre_nuages"]) * smoothstep(0.15, 0.5, cloud_cover) * (1.0 - 0.55 * smoothstep(0.75, 1.0, cloud_cover)) * (1.0 - night)
+	weather = str(live["etat"])
+	var snowing: bool = seasons_enabled and season_index == 3 and rain_amount > 0.15
+	rain.emitting = quality > 0 and rain_amount > 0.12 and not snowing
+	snow.emitting = quality > 0 and snowing
+	rain.direction = Vector3(cos(wind_angle) * wind_speed * 0.035, -1.0, sin(wind_angle) * wind_speed * 0.035)
+	snow.gravity = Vector3(cos(wind_angle) * wind_speed * 0.12, -0.6, sin(wind_angle) * wind_speed * 0.12)
 
 
 func _build_precipitation() -> void:
@@ -249,6 +302,10 @@ func weather_label() -> String:
 	var s := ""
 	if seasons_enabled:
 		s = SEASONS[season_index] + " · "
+	if not live.is_empty():
+		var tr: float = live["tendance"]
+		return "%s%s · %d °C · %d km/h · %d hPa %s" % [s, Tuning.WEATHER[live["etat"]]["nom"], int(round(live["air"])),
+			int(float(live["vent"]) / 1.4) * 5, int(live["pression"]), "↓" if tr < -1.5 else ("↑" if tr > 1.5 else "→")]
 	var w: String = WEATHER_NAMES.get(weather, weather)
 	if weather == "brume" and mist < 0.05:
 		w = "Beau temps (brume au lever)"
@@ -262,7 +319,10 @@ func _process(delta: float) -> void:
 	day_frac = sim.day_fraction() if sim.started else 0.45
 	var day: int = sim.current_day()
 
-	# Saisons (visuelles)
+	# Saisons
+	if not live.is_empty():
+		seasons_enabled = bool(sim.params["seasons"])
+		season_length = int(sim.params["season_length"])
 	if seasons_enabled:
 		season_pos = fposmod((sim.time_days if sim.started else 0.0) / float(maxi(season_length, 1)), 4.0)
 	else:
@@ -288,12 +348,29 @@ func _process(delta: float) -> void:
 	Geo.water_level = water_level
 
 	# Météo
-	if weather_mode == "auto":
+	if not live.is_empty():
+		_follow_live(delta)
+	elif weather_mode == "auto":
 		if day != _weather_day:
 			_weather_day = day
 			weather = _roll_weather(day)
 	else:
 		weather = weather_mode
+	if live.is_empty():
+		_decorative_weather(k)
+	var cam := get_viewport().get_camera_3d()
+	if cam:
+		if not live.is_empty():   # averse concentrée sur ce que l'on regarde
+			var reach: float = clampf(cam.global_position.y * 0.9, 20.0, 55.0)
+			rain.emission_box_extents = Vector3(reach * 1.2, 1, reach)
+		var focus: Vector3 = cam.global_position + (-cam.global_transform.basis.z) * 30.0
+		rain.global_position = Vector3(focus.x, 30.0, focus.z)
+		snow.global_position = Vector3(focus.x, 24.0, focus.z)
+	_light(k, delta)
+
+
+## Modèle d'origine : météo décorative, tirée une fois par jour ou imposée.
+func _decorative_weather(k: float) -> void:
 	var target_rain := 1.0 if weather == "pluie" else 0.0
 	var target_cloud := {"beau": 0.15, "canicule": 0.03, "nuageux": 0.62, "pluie": 0.9, "brume": 0.3, "neige": 0.85}.get(weather, 0.2) as float
 	var target_mist := 0.0
@@ -310,12 +387,9 @@ func _process(delta: float) -> void:
 	else:
 		rain.emitting = rain_amount > 0.3
 		snow.emitting = weather == "neige"
-	var cam := get_viewport().get_camera_3d()
-	if cam:
-		var focus: Vector3 = cam.global_position + (-cam.global_transform.basis.z) * 30.0
-		rain.global_position = Vector3(focus.x, 30.0, focus.z)
-		snow.global_position = Vector3(focus.x, 24.0, focus.z)
 
+
+func _light(k: float, delta: float) -> void:
 	# Soleil et lune
 	var pal := _palette(day_frac)
 	var dim: float = 1.0 - cloud_cover * 0.55 - rain_amount * 0.2
@@ -323,6 +397,11 @@ func _process(delta: float) -> void:
 	var overcast: float = clampf(cloud_cover * 1.1 - 0.1, 0.0, 0.85)
 	zenith_color = (pal[0] as Color).lerp(grey * (0.25 + 0.75 * (1.0 - night)), overcast * 0.7)
 	horizon_color = (pal[1] as Color).lerp(grey * (0.3 + 0.7 * (1.0 - night)), overcast * 0.6)
+	var gloom: float = 1.0
+	if not live.is_empty():      # sous l'orage, la vallée s'assombrit vraiment
+		gloom = 1.0 - 0.30 * smoothstep(0.35, 0.95, cloud_cover) - 0.28 * smoothstep(0.45, 1.0, rain_amount)
+		zenith_color = zenith_color * gloom
+		horizon_color = horizon_color * gloom
 	var is_day: bool = day_frac > 0.2 and day_frac < 0.85
 	night = lerpf(night, 0.0 if is_day else 1.0, k)
 	if is_day:
@@ -334,9 +413,10 @@ func _process(delta: float) -> void:
 		var elev_m: float = sin(tn * PI)
 		sun.rotation = Vector3(-deg_to_rad(12.0 + 45.0 * elev_m), deg_to_rad(lerpf(-60.0, 60.0, tn)), 0)
 	sun.light_color = pal[2]
-	sun.light_energy = float(pal[3]) * dim
+	_flash = maxf(0.0, _flash - delta * 4.0)
+	sun.light_energy = float(pal[3]) * dim * gloom + _flash * float(Tuning.FX["eclair"]) * 0.22
 	env.ambient_light_color = (pal[4] as Color).lerp(grey, overcast * 0.4)
-	env.ambient_light_energy = float(pal[5]) * (1.0 + overcast * 0.25)
+	env.ambient_light_energy = float(pal[5]) * (1.0 + overcast * 0.25) * lerpf(1.0, gloom, 0.6) + _flash * float(Tuning.FX["eclair"]) * 0.10
 	env.fog_light_color = horizon_color.lerp(Color(0.75, 0.78, 0.82), mist * 0.6)
 	env.fog_density = 0.0009 + 0.0022 * rain_amount + 0.0018 * mist + 0.0006 * snow_cover
 	env.fog_height_density = 0.12 * mist
@@ -346,6 +426,8 @@ func _process(delta: float) -> void:
 	sky_mat.set_shader_parameter("horizon", horizon_color)
 	sky_mat.set_shader_parameter("ground", horizon_color.darkened(0.6))
 	sky_mat.set_shader_parameter("cloud_cover", cloud_cover)
+	sky_mat.set_shader_parameter("cloud_drift", _cloud_drift)
+	sky_mat.set_shader_parameter("flash", _flash)
 	sky_mat.set_shader_parameter("cloud_color", Color(1, 1, 1).lerp(horizon_color, 0.35).lerp(Color(0.45, 0.47, 0.52), rain_amount * 0.7) * (1.0 - night * 0.8))
 	sky_mat.set_shader_parameter("stars", night * (1.0 - cloud_cover))
 	sky_mat.set_shader_parameter("disk_size", 1.0 if night < 0.5 else 1.6)

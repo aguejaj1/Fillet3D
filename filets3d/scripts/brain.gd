@@ -89,6 +89,10 @@ static func _common_state(f: Fisher, ctx: Dictionary) -> String:
 	lines.append("- Ta réputation dans la vallée : %s." % _rep_word(f.reputation))
 	lines.append("- " + str(ctx["texte_regle"]))
 	lines.append("- " + str(ctx["autres"]))
+	if str(ctx.get("peche", "")) != "":
+		lines.append("- " + str(ctx["peche"]))
+	if str(ctx.get("marche", "")) != "":
+		lines.append("- " + str(ctx["marche"]))
 	if str(ctx["resume_conseil"]) != "":
 		lines.append("- Dernier conseil : " + str(ctx["resume_conseil"]))
 	if str(ctx["boite"]) != "":

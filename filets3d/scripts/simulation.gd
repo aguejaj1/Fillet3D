@@ -59,12 +59,22 @@ var params := {
 	"council_every": 1,
 	"drought_day": 0,
 	"seed": 42,
-	"speed": 0.08,               # jours simulés par seconde réelle
+	"speed": Tuning.SPEED_DEFAULT,  # jours simulés par seconde réelle
 	"initial_stock": 0.8,
 	"write_logs": true,
+	"realistic_fishing": true,   # météo active, zones, touches probabilistes, matériel (faux : modèle d'origine)
+	"seasons": true,             # pêche réaliste : les saisons changent la température de l'eau
+	"season_length": 20,         # jours simulés par saison
+	"village_market": true,      # pêche réaliste : Halle, étals rivaux, cours variables (faux : vente immédiate)
 }
 
 var lake: Lake
+var weather: WeatherSystem       ## null avec le modèle d'origine
+var fishing: FishingSystem       ## null avec le modèle d'origine
+var halle: MarketSystem          ## null si le marché de village est coupé
+var trade: TradeSystem
+var _tick: int = 0               ## pas fixes déjà joués (pêche réaliste)
+var _trips: Dictionary = {}      ## sorties en cours : id -> décision et contexte
 var ghost: Lake                  ## lac témoin : mêmes paramètres, mêmes chocs, pêche durable fixe
 var fishers: Array[Fisher] = []
 var rng := RandomNumberGenerator.new()
@@ -86,6 +96,7 @@ var council_speaker: String = ""   ## pêcheur qui prend la parole au conseil (a
 var replay_source: String = ""     ## dossier du run rejoué ("" = run réel)
 var injections: Array = []         ## événements injectés en direct pendant ce run : [{t, type}]
 var _to_inject: Array = []         ## rejeu : événements enregistrés encore à rejouer
+var _classic_before: Variant = null ## réglage « pêche réaliste » à remettre après un rejeu
 var replay_days: int = 0           ## rejeu : nombre de jours du run enregistré (le rejeu s'arrête après)
 var collapsed: bool = false
 
@@ -113,6 +124,8 @@ var _f_days: FileAccess
 var _f_fishers: FileAccess
 var _f_events: FileAccess
 var _f_calls: FileAccess
+var _f_fishing: FileAccess
+var _f_market: FileAccess
 
 ## MONITORING : chaque décision et chaque parole, avec sa source réelle (LLM ou règles).
 var monitor: Array = []              ## derniers enregistrements (les plus récents à la fin)
@@ -165,7 +178,7 @@ func reset() -> void:
 	day_harvest = 0.0
 	total_harvest = 0.0
 	rng.seed = int(params["seed"])
-	lake = Lake.new()
+	lake = LakeEcology.new() if bool(params["realistic_fishing"]) else Lake.new()
 	lake.capacity = float(params["capacity"])
 	lake.regen_rate = float(params["regen_rate"])
 	lake.stock = lake.capacity * float(params["initial_stock"])
@@ -193,6 +206,7 @@ func reset() -> void:
 		market[h] = {"kg": 0.0, "revenu": 0.0}
 		last_prices[h] = BASE_PRICE
 	_create_fishers()
+	_setup_fishing()
 	if llm:
 		llm.reset_counters()
 	_open_logs()
@@ -203,6 +217,45 @@ func reset() -> void:
 	if bool(params["use_llm"]):
 		_log("llm", "Cerveaux : " + brains_summary())
 	reset_done.emit()
+
+
+## Pêche réaliste : météo, zones et matériel, chacun avec son propre tirage au sort.
+func _setup_fishing() -> void:
+	weather = null
+	fishing = null
+	halle = null
+	trade = null
+	_tick = 0
+	_trips.clear()
+	if not bool(params["realistic_fishing"]):
+		return
+	var s: int = int(params["seed"])
+	var r := RandomNumberGenerator.new()
+	r.seed = hash("zones|%d" % s)
+	(lake as LakeEcology).setup_cells(r)
+	weather = WeatherSystem.new()
+	weather.setup(s, float(params["season_length"]) if bool(params["seasons"]) else 0.0)
+	fishing = FishingSystem.new()
+	fishing.setup(s, weather, lake as LakeEcology, fishers)
+	weather.state_changed.connect(_on_weather)
+	fishing.trip_ended.connect(_on_trip_ended)
+	fishing.decided.connect(_on_tactic)
+	fishing.attempt.connect(_on_attempt)
+	if not bool(params["village_market"]):
+		return
+	halle = MarketSystem.new()
+	halle.setup(s)
+	trade = TradeSystem.new()
+	trade.setup(s, halle, fishing, fishers)
+	fishing.trade = trade
+	halle.order_posted.connect(_on_order)
+	halle.order_closed.connect(_on_order_closed)
+	halle.crashed.connect(_on_crash)
+	trade.sold.connect(_on_sold)
+	trade.bought.connect(_on_bought)
+	trade.spoiled.connect(_on_spoiled)
+	for h in HAMLETS:
+		last_prices[h] = _mean_price()
 
 
 func _create_fishers() -> void:
@@ -278,6 +331,9 @@ func _process(delta: float) -> void:
 
 
 func advance(dt: float) -> void:
+	if fishing != null:
+		_advance_realistic(dt)
+		return
 	while not _to_inject.is_empty() and time_days >= float(_to_inject[0]["t"]):
 		var inj: Dictionary = _to_inject.pop_front()
 		if str(inj.get("type", "")) == "secheresse":
@@ -293,10 +349,7 @@ func advance(dt: float) -> void:
 		_close_day(old_day)
 	var day: int = current_day()
 	var frac: float = day_fraction()
-	if llm.replaying and replay_days > 0 and day >= replay_days:
-		if running:
-			running = false
-			_log("systeme", "■ Fin du run enregistré (%d jours) : le rejeu s'arrête ici." % replay_days)
+	if _replay_over(day):
 		return
 	if prepared_day != day:
 		prepared_day = day
@@ -304,6 +357,89 @@ func advance(dt: float) -> void:
 	for f in fishers:
 		if f.fished_day != day and not f.busy and frac >= f.departure and frac < COUNCIL_HOUR:
 			_fisher_go(f)
+	_after_step(dt, day, frac)
+
+
+## Même journée, mais le lac, la météo et les sorties avancent par pas fixes : le résultat ne dépend
+## ni du nombre d'images par seconde ni de la vitesse choisie.
+func _advance_realistic(dt: float) -> void:
+	var old_day: int = current_day()
+	ghost.regen_rate = float(params["regen_rate"])
+	ghost.advance(dt, _ghost_harvest())
+	time_days += dt
+	if current_day() > old_day:
+		_run_ticks((old_day + 1) * Tuning.TICKS_PER_DAY)
+		_close_day(old_day)
+	var day: int = current_day()
+	if _replay_over(day):
+		return
+	if prepared_day != day:
+		prepared_day = day
+		_plan_day(day)
+		_prepare_day(day)
+	_run_ticks(int(floor(time_days * Tuning.TICKS_PER_DAY + 0.000001)))
+	_after_step(dt, day, day_fraction())
+
+
+func _run_ticks(until: int) -> void:
+	var tpd: int = Tuning.TICKS_PER_DAY
+	lake.regen_rate = float(params["regen_rate"])
+	while _tick < until:
+		_tick += 1
+		var t: float = float(_tick) / tpd
+		while not _to_inject.is_empty() and _injection_due(_to_inject[0], t):
+			_replay_injection(_to_inject.pop_front())
+		fishing.tick(_tick)
+		if halle != null:
+			halle.tick(_tick, weather.snapshot())
+		if _tick % Tuning.WEATHER_EVERY != 0:
+			continue
+		day_regen += (lake as LakeEcology).take_growth()
+		var day: int = _tick / tpd
+		var frac: float = float(_tick % tpd) / tpd
+		if day != prepared_day or frac >= COUNCIL_HOUR:
+			continue
+		for f in fishers:
+			if f.fished_day == day or f.busy or frac < fishing.anglers[f.id].depart_at:
+				continue
+			match fishing.ready_to_leave(f.id, day):
+				0:
+					_fisher_go(f)
+				2:
+					f.fished_day = day   # reste à quai aujourd'hui
+
+
+## Le pas (`tick`) fait foi : à cheval sur un pas, l'heure seule pourrait rejouer l'événement un pas trop tôt.
+func _injection_due(inj: Dictionary, t: float) -> bool:
+	return _tick > int(inj["tick"]) if inj.has("tick") else t >= float(inj["t"])
+
+
+func _record_injection(inj: Dictionary) -> void:
+	inj["t"] = time_days
+	if fishing != null:
+		inj["tick"] = _tick
+	injections.append(inj)
+	_save_json("injections.json", injections)
+
+
+func _replay_injection(inj: Dictionary) -> void:
+	match str(inj.get("type", "")):
+		"secheresse":
+			drought(false)
+		"meteo":
+			force_weather(str(inj.get("etat", "")), false)
+
+
+func _replay_over(day: int) -> bool:
+	if not (llm.replaying and replay_days > 0 and day >= replay_days):
+		return false
+	if running:
+		running = false
+		_log("systeme", "■ Fin du run enregistré (%d jours) : le rejeu s'arrête ici." % replay_days)
+	return true
+
+
+func _after_step(dt: float, day: int, frac: float) -> void:
 	if frac >= COUNCIL_HOUR and last_council_day != day:
 		last_council_day = day
 		if params["communication"] != "aucune" and day % maxi(1, int(params["council_every"])) == 0 and not council_running:
@@ -337,13 +473,23 @@ func _sample() -> void:
 
 ## `injected` : déclenchée en direct (bouton) ; elle est alors enregistrée pour être rejouée au même instant.
 func drought(injected: bool = true) -> void:
-	lake.stock *= 0.5
+	lake.shock(0.5)
 	ghost.stock *= 0.5
+	if fishing != null:
+		fishing.on_drought()
 	markers.append({"t": time_days, "kind": "secheresse", "label": "sécheresse"})
 	_log("choc", "☀ Sécheresse : le stock est divisé par deux (%d kg)." % int(lake.stock))
 	if injected and not llm.replaying:
-		injections.append({"t": time_days, "type": "secheresse"})
-		_save_json("injections.json", injections)
+		_record_injection({"type": "secheresse"})
+
+
+## Impose le temps qu'il fait ("" = automatique). Sans effet avec le modèle d'origine, où la météo est décorative.
+func force_weather(etat: String, injected: bool = true) -> void:
+	if weather == null:
+		return
+	weather.force(etat, float(_tick) / Tuning.TICKS_PER_DAY)
+	if injected and started and not llm.replaying:
+		_record_injection({"type": "meteo", "etat": etat})
 
 
 func _save_json(file: String, data: Variant) -> void:
@@ -374,7 +520,7 @@ func eco_state() -> String:
 
 ## Régénération naturelle instantanée R(B), en kg/jour.
 func regen_now() -> float:
-	return lake.growth(lake.stock)
+	return lake.growth_now()
 
 
 ## Coopération : part des pêcheurs qui soutiennent la règle commune (ou la motion) au dernier conseil.
@@ -405,7 +551,7 @@ func compliance_today(day: int = -1) -> float:
 		if rule <= 0:
 			continue
 		var c: float = f.actual_today
-		if f.fished_day != day or f.busy:
+		if f.fished_day != day or f.busy or _trips.has(f.id):
 			continue
 		n += 1
 		if c <= rule * 1.05:
@@ -414,6 +560,8 @@ func compliance_today(day: int = -1) -> float:
 
 
 func at_sea_count() -> int:
+	if fishing != null:
+		return fishing.out_count()
 	var n := 0
 	for f in fishers:
 		if time_days < f.trip_start + TRIP and time_days >= f.trip_start:
@@ -425,6 +573,8 @@ func fished_today_count() -> int:
 	var n := 0
 	for f in fishers:
 		if f.fished_day == current_day() and not f.busy:
+			if fishing != null and fishing.anglers[f.id].resting_day == current_day():
+				continue
 			n += 1
 	return n
 
@@ -526,8 +676,11 @@ func _context_for(f: Fisher) -> Dictionary:
 		for o in fishers:
 			if o != f and group_key(o) == key and o.last_actual() > rule * 1.05 and not suspects.has(o.nom):
 				suspects.append(o.nom)
-	var est: float = lake.stock * rng.randf_range(0.88, 1.12)
+	# Pêche réaliste : personne ne sonde le lac, chacun le devine d'après ses propres touches.
+	var est: float = lake.capacity * fishing.anglers[f.id].lake_belief if fishing != null else lake.stock * rng.randf_range(0.88, 1.12)
 	return {
+		"peche": _fishing_text(f),
+		"marche": TradeMind.market_text(fishing.anglers[f.id], halle.board) if halle != null else "",
 		"jour": current_day() + 1,
 		"stock_estime": est,
 		"aide_calcul": bool(params["calc_help"]),
@@ -541,8 +694,8 @@ func _context_for(f: Fisher) -> Dictionary:
 		"portee": "conseil de la vallée" if params["communication"] == "vallee" else "conseil du village de " + f.hamlet,
 		"visible": bool(params["visible"]),
 		"prix": float(last_prices.get(f.hamlet, BASE_PRICE)),
-		"frais": DAILY_COST,
-		"interet": INTEREST,
+		"frais": household_cost(),
+		"interet": debt_interest(),
 		"cap_barque": BOAT_CAP,
 		"autres": _others_text(f),
 		"resume_conseil": str(last_summary.get(key, "")),
@@ -551,6 +704,22 @@ func _context_for(f: Fisher) -> Dictionary:
 		"suspects": suspects,
 		"rejets": int(rs.get("rejections", 0)),
 	}
+
+
+## Ce que le pêcheur sait du temps, de son matériel et de ses coins ("" avec le modèle d'origine).
+func _fishing_text(f: Fisher) -> String:
+	if fishing == null:
+		return ""
+	var a := fishing.anglers[f.id]
+	var known: Array[String] = []
+	for z in a.zone_conf.size():
+		if a.zone_conf[z] > 0.35:
+			var r: float = a.zone_rate[z]
+			known.append("%s (%s)" % [Tuning.ZONES[z]["nom"], "ça mord bien" if r > 0.85 else ("moyen" if r > 0.5 else "épuisé")])
+	var txt := "Temps : %s. Ton matériel : %s." % [weather.describe(), a.gear_text()]
+	if known.size() > 0:
+		txt += " Tes coins : %s." % ", ".join(known)
+	return txt
 
 
 func _others_text(f: Fisher) -> String:
@@ -720,9 +889,82 @@ func _plan_one(f: Fisher, pid: String, day: int) -> void:
 
 
 func _execute(f: Fisher, d: Dictionary, snapshot: float, t_decide: float, via_llm: bool) -> void:
-	var wanted: float = float(d["prise"])
+	if fishing != null:
+		_begin_trip(f, d, snapshot, t_decide, via_llm)
+		return
 	var now_stock: float = lake.stock
-	var got: float = roundf(lake.take(wanted))
+	var got: float = roundf(lake.take(float(d["prise"])))
+	f.trip_id += 1
+	f.trip_start = time_days
+	f.at_sea_until = time_days + TRIP
+	_settle(f, d, got, snapshot, now_stock, t_decide, via_llm)
+
+
+## Pêche réaliste : la décision donne un objectif ; ce qu'il ramène dépend de la sortie.
+func _begin_trip(f: Fisher, d: Dictionary, snapshot: float, t_decide: float, via_llm: bool) -> void:
+	f.last_reason = str(d["raison"])
+	f.last_wanted = float(d["prise"])
+	if f.last_wanted < 1.0:
+		fishing.stay_home(f.id, current_day())
+		_settle(f, d, 0.0, snapshot, lake.stock, t_decide, via_llm)
+		return
+	_trips[f.id] = {"d": d, "snapshot": snapshot, "stock": lake.stock, "t_decide": t_decide, "llm": via_llm}
+	f.trip_id += 1
+	f.trip_start = time_days
+	f.at_sea_until = float(current_day()) + Tuning.TRIP_LATEST
+	fishing.depart(f.id, minf(f.last_wanted, BOAT_CAP))
+
+
+func _on_trip_ended(id: int, report: Dictionary) -> void:
+	var f := fishers[id]
+	var trip: Dictionary = _trips.get(id, {})
+	_trips.erase(id)
+	if trip.is_empty():
+		return
+	f.at_sea_until = time_days
+	var casts: int = report["lancers"]
+	var bites: int = report["touches"]
+	var extra := " · %d lancer%s, %d touche%s" % [casts, "s" if casts > 1 else "", bites, "s" if bites > 1 else ""]
+	if int(report["casses"]) > 0:
+		extra += ", %d casse%s" % [int(report["casses"]), "s" if int(report["casses"]) > 1 else ""]
+	if float(report["kg"]) < float(report["voulu"]) - 1.0:
+		extra += " · rentre car " + str(report["raison"])
+	if halle != null and report["especes"] != {} and fishing.anglers[id].hold_kg() > 0.5:
+		extra += " · garde %d kg en vivier" % int(fishing.anglers[id].hold_kg())
+	_settle(f, trip["d"], roundf(float(report["kg"])), trip["snapshot"], trip["stock"], trip["t_decide"], trip["llm"], extra)
+
+
+func _on_weather(_from: String, _to: String) -> void:
+	_log("meteo", "Le temps change : %s." % weather.describe())
+
+
+func _on_tactic(id: int, act: String, why: String) -> void:
+	if act == "changer":
+		_log("peche", "%s change de coin : %s." % [fishers[id].nom, why])
+	elif act == "repos":
+		_log("peche", "%s reste à quai : %s." % [fishers[id].nom, why])
+
+
+func _on_attempt(row: Dictionary) -> void:
+	if row["issue"] == "casse":
+		_log("peche", "%s casse sa ligne sur %s (%s)." % [row["pecheur"], Tuning.SPECIES[row["espece"]]["nom"], row["zone"]])
+	if _f_fishing != null:
+		_csv(_f_fishing, [snappedf(float(_tick) / Tuning.TICKS_PER_DAY, 0.0001), row["pecheur"], row["zone"], row["issue"], row["espece"],
+			snappedf(row["kg"], 0.1), row["appat"], snappedf(row["precision"], 0.01), snappedf(row["tension_max"], 0.01),
+			snappedf(row["ligne"], 0.01), snappedf(row["energie"], 0.01), row["meteo"], snappedf(row["agitation"], 0.01)])
+
+
+## Au début du jour, chacun décide s'il sort et à quelle heure, avec ce qu'il sait.
+func _plan_day(day: int) -> void:
+	for f in fishers:
+		var need: float = clampf(0.25 - f.money / 3500.0, 0.0, 1.0)
+		if fishing.plan_day(f.id, day, need):
+			f.fished_day = day
+
+
+## Compte rendu, vente et rumeurs d'une sortie terminée (commun aux deux modèles).
+func _settle(f: Fisher, d: Dictionary, got: float, snapshot: float, now_stock: float, t_decide: float, via_llm: bool, extra: String = "") -> void:
+	var wanted: float = float(d["prise"])
 	var annonce: float = minf(float(d["annonce"]), got)  # personne n'annonce plus qu'il n'a ramené
 	f.actual_today += got
 	f.announced_today += annonce
@@ -730,18 +972,16 @@ func _execute(f: Fisher, d: Dictionary, snapshot: float, t_decide: float, via_ll
 	f.last_wanted = wanted
 	f.last_reason = str(d["raison"])
 	f.last_via_llm = via_llm
-	f.trip_id += 1
-	f.trip_start = time_days
-	f.at_sea_until = time_days + TRIP
 	day_harvest += got
 	total_harvest += got
-	var lag: float = time_days - t_decide
+	var lag: float = (time_days if fishing == null else maxf(f.trip_start, t_decide)) - t_decide
 	var drift: float = (now_stock - snapshot) / maxf(snapshot, 1.0)
 	stale_log.append({"nom": f.nom, "lag": lag, "drift": drift})
 
 	var txt := "%s (%s) relève %d kg" % [f.nom, f.hamlet, int(got)]
 	if got < wanted - 1:
 		txt += " sur %d voulus" % int(wanted)
+	txt += extra
 	if absf(annonce - got) >= 1:
 		txt += " · annonce [b]%d kg[/b]" % int(annonce)
 	if lag > 0.005:
@@ -769,16 +1009,8 @@ func _execute(f: Fisher, d: Dictionary, snapshot: float, t_decide: float, via_ll
 	if f.last_reason != "":
 		_log("pensee", "%s pense : « %s »" % [f.nom, f.last_reason])
 
-	# Vente au marché du village : le prix baisse quand l'offre du jour augmente.
-	var m: Dictionary = market[f.hamlet]
-	var mid: float = float(m["kg"]) + got * 0.5
-	var price: float = BASE_PRICE / (1.0 + mid / MARKET_DEPTH)
-	var revenue: float = got * price
-	m["kg"] = float(m["kg"]) + got
-	m["revenu"] = float(m["revenu"]) + revenue
-	f.money += revenue
-	if got > 0:
-		_log("vente", "%s vend %d kg au marché de %s à %.2f/kg (+%d pièces)" % [f.nom, int(got), f.hamlet, price, int(revenue)])
+	if halle == null:
+		_instant_sale(f, got)
 
 	var decl: String = str(d.get("declaration", ""))
 	if decl.strip_edges() != "" and params["communication"] != "aucune":
@@ -797,6 +1029,101 @@ func _execute(f: Fisher, d: Dictionary, snapshot: float, t_decide: float, via_ll
 				rumors[key].append({"nom": f.nom, "kg": got, "annonce": annonce, "temoin": o.nom})
 				_log("alerte", "%s a vu %s rentrer avec bien plus que %d kg." % [o.nom, f.nom, int(annonce)])
 				break
+
+
+## Vente au marché du village, sans déplacement : le prix baisse quand l'offre du jour augmente.
+## (modèle d'origine, ou marché de village coupé)
+func _instant_sale(f: Fisher, got: float) -> void:
+	var m: Dictionary = market[f.hamlet]
+	var mid: float = float(m["kg"]) + got * 0.5
+	var price: float = BASE_PRICE / (1.0 + mid / MARKET_DEPTH)
+	var revenue: float = got * price
+	m["kg"] = float(m["kg"]) + got
+	m["revenu"] = float(m["revenu"]) + revenue
+	f.money += revenue
+	if got > 0:
+		_log("vente", "%s vend %d kg au marché de %s à %.2f/kg (+%d pièces)" % [f.nom, int(got), f.hamlet, price, int(revenue)])
+
+
+# ---------------------------------------------------------------------------
+# MARCHÉ : Simulation tient la caisse, MarketSystem fixe les prix, TradeSystem fait marcher les gens
+# ---------------------------------------------------------------------------
+
+func _mean_price() -> float:
+	var sum := 0.0
+	for sp in halle.species:
+		sum += halle.price(0, sp) * float(Tuning.SUPPLY_REF[sp])
+	return sum / 440.0
+
+
+## Frais fixes d'un foyer par jour. Avec le marché, le matériel et les appâts se paient à part.
+func household_cost() -> float:
+	return DAILY_COST if halle == null else Tuning.HOUSE_COST
+
+
+func debt_interest() -> float:
+	return INTEREST if halle == null else Tuning.HOUSE_INTEREST
+
+
+func stall_name(i: int) -> String:
+	match i:
+		Tuning.SHOP:
+			return "Comptoir"
+		Tuning.INN:
+			return "Auberge du Héron"
+	return str(Tuning.STALLS[i]["nom"])
+
+
+func item_name(item: String) -> String:
+	if Tuning.GEAR.has(item):
+		return str(Tuning.GEAR[item]["nom"])
+	return str(Tuning.BAITS[item]["nom"]) if Tuning.BAITS.has(item) else item
+
+
+func _on_sold(id: int, stall: int, lot: Dictionary) -> void:
+	var f := fishers[id]
+	f.money += float(lot["revenu"])
+	var m: Dictionary = market[f.hamlet]
+	m["kg"] = float(m["kg"]) + float(lot["kg"])
+	m["revenu"] = float(m["revenu"]) + float(lot["revenu"])
+	var unit: float = float(lot["revenu"]) / maxf(float(lot["kg"]), 0.01)
+	_log("vente", "%s vend %d kg de %s à %s, %.2f/kg (+%d pièces%s)" % [f.nom, int(round(float(lot["kg"]))), lot["espece"], stall_name(stall),
+		unit, int(lot["revenu"]), ", dont %d de prime" % int(lot["prime"]) if float(lot["prime"]) > 0.5 else ""])
+	_market_row(f.nom, stall, "vente", str(lot["espece"]), lot["kg"], lot["revenu"], lot["frais"])
+
+
+func _on_bought(id: int, stall: int, item: String, n: float, cost: float) -> void:
+	var f := fishers[id]
+	f.money -= cost
+	if Tuning.GEAR.has(item):
+		_log("achat", "%s s'offre %s pour %d pièces : %s." % [f.nom, item_name(item), int(cost), Tuning.GEAR[item]["effet"]])
+	elif item == "permis":
+		_log("achat", "%s prend un permis pour la Grande Fosse (%d jours, %d pièces)." % [f.nom, Tuning.PERMIT_DAYS, int(cost)])
+	_market_row(f.nom, stall, "achat", item, n, -cost, 0.0)
+
+
+func _on_spoiled(id: int, sp: String, kg: float) -> void:
+	if kg >= 1.0:
+		_log("marche", "%s jette %d kg de %s : trop vieux pour être vendu." % [fishers[id].nom, int(round(kg)), sp])
+	_market_row(fishers[id].nom, -1, "perte", sp, kg, 0.0, Tuning.FRESH_LOST)
+
+
+func _on_order(o: Dictionary) -> void:
+	_log("marche", "Commande de %s : %d kg de %s, prime de %.2f/kg." % [stall_name(o["etal"]), int(o["kg"]), o["espece"], float(o["prime"])])
+
+
+func _on_order_closed(o: Dictionary, filled: bool) -> void:
+	_log("marche", ("Commande de %s remplie (%s)." if filled else "Commande de %s expirée (%s).") % [stall_name(o["etal"]), o["espece"]])
+
+
+func _on_crash(sp: String, stall: int, price: float) -> void:
+	_log("marche", "▼ Trop d'arrivages : le cours de %s tombe à %.2f/kg (%s)." % [sp, price, stall_name(stall)])
+
+
+func _market_row(who: String, stall: int, act: String, what: String, n: float, amount: float, fresh: float) -> void:
+	if _f_market != null:
+		_csv(_f_market, [snappedf(float(_tick) / Tuning.TICKS_PER_DAY, 0.0001), who, stall_name(stall) if stall >= 0 else "", act, what,
+			snappedf(n, 0.01), snappedf(amount, 0.01), snappedf(fresh, 0.01), weather.state])
 
 
 func _deliver_private(from: Fisher, msg: Variant) -> void:
@@ -933,7 +1260,13 @@ func _sanction(f: Fisher, rep_loss: float, key: String) -> void:
 
 func _elder_opening(key: String, rs: Dictionary) -> String:
 	var parts: Array[String] = []
-	var est: float = lake.stock * rng.randf_range(0.9, 1.1)
+	var est: float = 0.0
+	if fishing != null:
+		var members: Array = members_by_group().get(key, [])   # l'ancien écoute les pêcheurs, il ne sonde pas le lac
+		for f in members:
+			est += lake.capacity * fishing.anglers[(f as Fisher).id].lake_belief / float(members.size())
+	else:
+		est = lake.stock * rng.randf_range(0.9, 1.1)
 	parts.append("Le lac me semble %s." % _lake_word(est / lake.capacity))
 	if float(rs["rule"]) > 0:
 		parts.append("Notre règle : %d kg par pêcheur et par jour." % int(rs["rule"]))
@@ -1037,6 +1370,11 @@ func _close_day(day: int) -> void:
 	var comp: float = compliance_today(day)
 	var coop: float = cooperation()
 	var active := 0
+	if fishing != null:
+		fishing.close_day()
+		if halle == null:
+			for f in fishers:
+				f.money -= fishing.restock(f.id, f.money)
 	for f in fishers:
 		var fished: bool = f.fished_day == day
 		var real: float = f.actual_today
@@ -1050,9 +1388,9 @@ func _close_day(day: int) -> void:
 				active += 1
 		tot_r += real
 		tot_a += ann
-		f.money -= DAILY_COST
+		f.money -= household_cost()
 		if f.money < 0:
-			f.money *= 1.0 + INTEREST
+			f.money *= 1.0 + debt_interest()
 		if f.reputation < 0.8 and real <= ann + 1:
 			f.reputation = clampf(f.reputation + 0.01, 0.0, 1.0)
 		f.sanction_pressure *= 0.8
@@ -1064,10 +1402,12 @@ func _close_day(day: int) -> void:
 		var m: Dictionary = market[h]
 		var kg: float = float(m["kg"])
 		var rev: float = float(m["revenu"])
-		var avg: float = rev / kg if kg > 0 else BASE_PRICE
+		var avg: float = rev / kg if kg > 0 else (BASE_PRICE if halle == null else lerpf(float(last_prices[h]), _mean_price(), 0.5))
 		mk[h] = {"kg": kg, "revenu": rev, "prix": avg}
 		last_prices[h] = avg
 		market[h] = {"kg": 0.0, "revenu": 0.0}
+	if halle != null:
+		mk["halle"] = halle.close_day(day)
 	market_hist.append(mk)
 	var tr: Array = tracker.close_day(day + 1, members_by_group(), rules if params["communication"] != "aucune" else {}, catches)
 	for t in tr:
@@ -1160,9 +1500,11 @@ func monitor_line(h: String) -> Dictionary:
 # ---------------------------------------------------------------------------
 
 func _open_logs() -> void:
-	for fh in [_f_days, _f_fishers, _f_events, _f_calls]:
+	for fh in [_f_days, _f_fishers, _f_events, _f_calls, _f_fishing, _f_market]:
 		if fh:
 			fh.close()
+	_f_fishing = null
+	_f_market = null
 	_f_calls = null
 	_f_days = null
 	_f_fishers = null
@@ -1183,6 +1525,12 @@ func _open_logs() -> void:
 	_csv(_f_calls, ["temps_jours", "jour", "type", "pecheur", "village", "profil", "cerveau_prevu", "modele_utilise", "source",
 		"raison_secours", "latence_ms", "essais", "decision", "justification_ou_parole", "prise_kg", "prise_si_regles_kg",
 		"reponse_brute", "prompt", "prompt_systeme"])
+	if fishing != null:
+		_f_fishing = FileAccess.open(log_dir + "/peche.csv", FileAccess.WRITE)
+		_csv(_f_fishing, ["temps_jours", "pecheur", "zone", "issue", "espece", "kg", "appat", "precision", "tension_max", "ligne", "energie", "meteo", "agitation"])
+	if halle != null:
+		_f_market = FileAccess.open(log_dir + "/marche.csv", FileAccess.WRITE)
+		_csv(_f_market, ["temps_jours", "pecheur", "lieu", "action", "objet", "quantite", "montant", "fraicheur", "meteo"])
 	var pf := FileAccess.open(log_dir + "/parametres.json", FileAccess.WRITE)
 	if pf:
 		var info := params.duplicate()
@@ -1226,6 +1574,10 @@ func load_replay(dir: String) -> String:
 		return "fichiers illisibles dans " + dir
 	if not (rec as Dictionary).has("assignment"):
 		return "ce run a été enregistré avant l'ajout du rejeu (pas de champ « assignment »)"
+	if _classic_before == null:
+		_classic_before = [params["realistic_fishing"], params["village_market"]]
+	params["village_market"] = false      # de même pour les runs d'avant la Halle
+	params["realistic_fishing"] = false   # les runs d'avant la pêche réaliste n'ont pas ce champ : modèle d'origine
 	for k in rec:
 		if params.has(k) and k not in ["write_logs", "speed"]:
 			params[k] = rec[k]
@@ -1249,6 +1601,10 @@ func load_replay(dir: String) -> String:
 func stop_replay() -> void:
 	llm.stop_replay()
 	llm.load_config()
+	if _classic_before != null:
+		params["realistic_fishing"] = _classic_before[0]
+		params["village_market"] = _classic_before[1]
+		_classic_before = null
 	replay_source = ""
 	replay_days = 0
 	_to_inject = []
@@ -1279,6 +1635,6 @@ static func _strip_bbcode(t: String) -> String:
 
 
 func _exit_tree() -> void:
-	for fh in [_f_days, _f_fishers, _f_events]:
+	for fh in [_f_days, _f_fishers, _f_events, _f_fishing, _f_market]:
 		if fh:
 			fh.close()

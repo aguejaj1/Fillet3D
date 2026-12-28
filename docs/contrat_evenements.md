@@ -21,6 +21,39 @@ Tous les temps sont en **jours simulés** (`temps_jours` = 3,25 signifie le jour
 
 `LLMClient.status_changed()` (sans charge utile) signale un changement d'état des appels (en cours, réussis, échoués).
 
+### 1.1 Signaux de la pêche réaliste (`scripts/fishing/`)
+
+Absents avec le modèle d'origine (`sim.fishing` et `sim.weather` valent `null`). La 3D s'y abonne à chaque nouvelle partie.
+
+| Signal | Charge utile | Émis quand |
+|---|---|---|
+| `FishingSystem.angler_state(id, from, to, info)` | états de `Angler.St` · `info` : `duree` (jours), `pos`, `zone`, `appat`, `flotteur`, `precision`, `energie`, `ligne`, et selon le cas `espece`, `kg`, `cible` | chaque changement d'état d'un pêcheur |
+| `FishingSystem.tension_changed(id, tension, distance)` | tension (1 = risque de casse), distance du poisson | chaque pas de combat |
+| `FishingSystem.nibble(id, strength)` · `bait_stolen(id)` | force de la touche, 0 à 1 | le poisson tâte l'appât, ou le vole |
+| `FishingSystem.fish_spooked(zone, pos, strength)` | zone, lieu, force 0 à 1 | un bruit fait fuir le poisson |
+| `FishingSystem.decided(id, act, why)` | `partir`, `changer`, `decaler`, `appat`, `pause`, `repos`, `rentrer`, et avec le marché `halle`, `vendre`, `garder` · raison lisible | chaque décision tactique |
+| `FishingSystem.attempt(row)` | une ligne de `peche.csv` | fin d'un lancer |
+| `FishingSystem.trip_ended(id, report)` | bilan de la sortie : `kg`, `voulu`, `raison`, compteurs | retour au ponton |
+| `WeatherSystem.state_changed(from, to)` | `clair`, `couvert`, `pluie`, `vent`, `orage` | changement de temps |
+| `WeatherSystem.sampled(snap)` | vent, pluie, pression, températures, eau trouble, vagues… | tous les 5 pas |
+| `WeatherSystem.lightning(pos, strength)` | lieu et force | éclair |
+| `LakeEcology.zone_changed(zone, ratio)` | densité de la zone, 0 à 1 | variation d'au moins 1 % |
+
+### 1.2 Signaux du marché de village (`scripts/market/`)
+
+Absents si le marché est coupé (`sim.halle` et `sim.trade` valent `null`). Étals : 0 Criée, 1 Fumoir, 2 Auberge, 3 à 6 étals de village ; 100 comptoir, 101 salle de l'auberge.
+
+| Signal | Charge utile | Émis quand |
+|---|---|---|
+| `MarketSystem.board_posted(board)` | `prix` (par étal, par espèce), `commandes`, `t` | l'ardoise publique est recopiée, quatre fois par jour |
+| `MarketSystem.stall_changed(stall, info)` | `part` (caisses, 0 à 1), `kg`, `prix` par espèce | vente, ou caisses qui se vident |
+| `MarketSystem.morning(prices)` | prix d'ouverture par étal | début de journée |
+| `MarketSystem.order_posted(order)` · `order_closed(order, filled)` | `etal`, `espece`, `kg`, `reste`, `prime`, `fin` | commande ouverte, remplie ou expirée |
+| `MarketSystem.crashed(species, stall, price)` | espèce, étal, nouveau prix | un cours tombe sous 58 % de son prix du matin |
+| `TradeSystem.sold(id, stall, lot)` | `espece`, `kg`, `revenu`, `prime`, `frais` | un pêcheur vend |
+| `TradeSystem.bought(id, stall, item, n, cost)` | article, quantité, coût | achat, réparation, permis ou repas |
+| `TradeSystem.spoiled(id, species, kg)` | espèce, poids | poisson trop vieux, jeté |
+
 ## 2. Types d'événements du monde (`evenements.csv`)
 
 Schéma d'une ligne : `temps_jours` (float, 3 décimales) · `type` (texte) · `texte` (texte, sans BBCode).
@@ -31,6 +64,8 @@ Schéma d'une ligne : `temps_jours` (float, 3 décimales) · `type` (texte) · `
 | `llm` | modèle utilisé, échec, secours, réponse trop tardive | `La décision de Gaspard (Ollama) est arrivée à 14 h, trop tard pour sortir : il reste à quai aujourd'hui.` |
 | `sortie` | prise réelle, éventuellement annonce différente | `Sabine (Bramois) relève 200 kg · annonce 80 kg · décidé sur un lac à 8148 kg, appliqué à 7940 kg · Groq` |
 | `vente` | vente au marché du village | `Gaspard vend 150 kg au marché de Tilque à 1.49/kg (+223 pièces)` |
+| `achat` | matériel ou permis (marché de village) | `Oriane s'offre ligne tressée pour 210 pièces : casse moins, s'use moins.` |
+| `marche` | commande, effondrement d'un cours, poisson jeté (marché de village) | `▼ Trop d'arrivages : le cours de carpe tombe à 0.62/kg (Fumoir Kerlou).` |
 | `echange` | déclaration publique, message privé, reproche | `✉ Aldric → Maëlle : « … »` |
 | `pensee` | justification privée de la décision | `Basile pense : « Je dois laisser suffisamment pour que la famille soit nourrie »` |
 | `conseil` | ouverture du conseil par l'ancien | `Conseil de Vallée. Le lac me semble en bonne santé. …` |
@@ -38,6 +73,8 @@ Schéma d'une ligne : `temps_jours` (float, 3 décimales) · `type` (texte) · `
 | `norme` | changement de statut de la norme | `Statut (Vallée) : Aucune règle → Motion en discussion` |
 | `alerte` | prise cachée surprise, passage sous le seuil | `⚠ Le lac passe sous le seuil de 800 kg : il ne se repeuple plus.` |
 | `choc` | événement injecté (sécheresse) | `☀ Sécheresse : le stock est divisé par deux (3920 kg).` |
+| `meteo` | changement de temps (pêche réaliste) | `Le temps change : orage, vent 40 km/h, …` |
+| `peche` | changement de coin, jour de repos, ligne cassée (pêche réaliste) | `Aldric change de coin : ça ne mord plus ici.` |
 | `jour` | bilan de fin de journée | `Fin du jour 1 · lac 7840 kg (Durable) · prélevé 650 kg, régénéré 490 kg · annoncé 550 kg` |
 
 Statuts possibles de la norme (`statut_norme`) : `Aucune règle`, `Convergence` (prises semblables sans règle votée : coïncidence possible), `Motion en discussion`, `Règle votée, à l'épreuve`, `Règle votée mais peu suivie`, `Norme établie`, `Règle contestée`, `Règle abandonnée`.
@@ -116,8 +153,12 @@ Un dossier par run : `user://journaux/<AAAA-MM-JJ_HH-MM-SS>_scenario<X>_graine<N
 | `jours.csv` | CSV | `jour, scenario, stock, stock_temoin, preleve, annonce, regeneration, cooperation, respect, pression, etat, cv_prises, statut_norme, regles, appels_llm` |
 | `pecheurs.csv` | CSV | `jour, pecheur, village, profil, cerveau, annonce, reel, ecart, argent, reputation, regle` |
 | `evenements.csv` | CSV | section 2 |
+| `peche.csv` | CSV | pêche réaliste seulement, une ligne par lancer : `temps_jours, pecheur, zone, issue, espece, kg, appat, precision, tension_max, ligne, energie, meteo, agitation` |
+| `marche.csv` | CSV | marché de village seulement, une ligne par vente ou achat : `temps_jours, pecheur, lieu, action, objet, quantite, montant, fraicheur, meteo` |
 | `appels_llm.csv` | CSV | section 3.3 |
 | `reponses_llm.json` | JSON | **réponses rejouables** : `{"<jour-1>\|<type>\|<pêcheur>": {"res": {…}, "brut": "…", "modele": "…", "latence_ms": 0, "erreur": ""}}` |
-| `injections.json` | JSON | événements injectés en direct : `[{"t": 6.5, "type": "secheresse"}]` |
+| `injections.json` | JSON | événements injectés en direct : `[{"t": 6.5, "type": "secheresse"}]` · en pêche réaliste, s'ajoutent le pas exact (`"tick": 13000`) et le type `{"type": "meteo", "etat": "orage"}` (temps imposé) |
+
+`parametres.json` contient aussi `realistic_fishing`, `village_market`, `seasons` et `season_length`. Un run sans `realistic_fishing` date d'avant la pêche réaliste : il est rejoué avec le modèle d'origine. De même, un run sans `village_market` est rejoué sans la Halle.
 
 Exemple de clé de `reponses_llm.json` : `"5|conseil|Gaspard"` = parole de Gaspard au conseil du jour 6.

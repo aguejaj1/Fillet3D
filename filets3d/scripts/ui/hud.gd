@@ -1,31 +1,56 @@
 class_name Hud
 extends CanvasLayer
-## Interface superposée à la scène 3D : commandes, indicateurs, graphiques, journal, paramètres,
-## comparaison des scénarios et explication du modèle. Tout est relié aux variables réelles du moteur.
+## Interface superposée à la scène 3D. À l'écran en permanence, seulement des widgets de coin : le temps, le pêcheur
+## choisi, les commandes de lecture et la barre de panneaux. Tout le reste (marché, journal, courbes, réglages…)
+## s'ouvre à la demande dans un volet. Tout est relié aux variables réelles du moteur.
 
 signal reset_view_requested
 signal cinema_requested
+signal follow_requested(id: int)    ## suivre ce pêcheur ; -1 : arrêter
+signal agent_selected(id: int)
 
-const C_PANEL := Color(0.07, 0.10, 0.13, 0.95)
-const C_TEXT := Color("dbe4ea")
-const C_MUTED := Color("93a4af")
-const C_ACCENT := Color("3fb6a8")
-const C_GOOD := Color("5cc98a")
-const C_WARN := Color("e3b23c")
-const C_BAD := Color("e05a4f")
-const C_COLLAPSE := Color("9b3b8f")
-const STATE_COLORS := {"Durable": Color("5cc98a"), "Fragile": Color("e3b23c"), "Critique": Color("e0703a"), "Effondré": Color("e05a4f")}
+const C_TEXT := UiKit.TEXT
+const C_MUTED := UiKit.MUTED
+const C_ACCENT := UiKit.ACCENT
+const C_GOOD := UiKit.GOOD
+const C_WARN := UiKit.WARN
+const C_BAD := UiKit.BAD
+const DRAWER_W := 420.0
+const CHARTS_H := 214.0
+## Barre de panneaux : [bouton, onglets du volet, aide]. « Courbes » s'ouvre en bas.
+const NAV := [
+	["Marché", ["Marché"], "Cours, commandes et ventes"],
+	["Pêcheurs", ["Pêcheurs", "Sorties"], "Bilan de chacun, matériel et intentions"],
+	["Lac", ["Lac"], "Stock, coins de pêche, règle commune et villages"],
+	["Journal", ["Journal", "Conseil"], "Ce qui se passe et ce qui se dit"],
+	["Courbes", [], "Stock, coopération et prélèvement au fil des jours"],
+	["Étude", ["Expériences", "Monitoring", "Modèle"], "Comparer les scénarios, suivre les IA, lire le modèle"],
+	["Réglages", ["Paramètres"], "Partie, météo, affichage, modèles de langage"],
+]
+const STATE_COLORS := {"Durable": UiKit.GOOD, "Fragile": UiKit.WARN, "Critique": Color("e0703a"), "Effondré": UiKit.BAD}
 const KIND_COLORS := {
-	"sortie": "#6cc3ef", "vente": "#93a4af", "echange": "#a6dcd4", "conseil": "#c2a2f2",
-	"regle": "#5cc98a", "norme": "#c2a2f2", "alerte": "#e05a4f", "choc": "#e3b23c",
-	"llm": "#7d8d98", "systeme": "#dbe4ea", "jour": "#7d8d98", "pensee": "#7d8d98",
+	"sortie": "#6cc3ef", "echange": "#a6dcd4", "conseil": "#c2a2f2",
+	"regle": "#66cf95", "norme": "#c2a2f2", "alerte": "#f0705f", "choc": "#eab548",
+	"llm": "#8495a0", "systeme": "#eaf0f3", "jour": "#8495a0", "pensee": "#8495a0", "meteo": "#8fb7d6", "peche": "#7fc4b8",
+	"vente": "#f0c35a", "achat": "#d9b36c", "marche": "#f0c35a",
 }
 const SCEN_CODES := ["A", "B", "C", "perso"]
-const SCEN_COLORS := {"A": Color("e05a4f"), "B": Color("5cc98a"), "C": Color("e3b23c")}
+const SCEN_COLORS := {"A": UiKit.BAD, "B": UiKit.GOOD, "C": UiKit.WARN}
 
 var sim: Simulation
 var root: Control
-var left: PanelContainer
+var sky: CornerWidgets.SkyCard          ## coin haut gauche : heure, temps, lac
+var agent_card: CornerWidgets.AgentCard ## coin bas gauche : pêcheur choisi
+var transport: PanelContainer       ## coin bas droit : lecture et vitesse
+var market_panel: MarketPanel
+var nav_btns: Array[Button] = []
+var sub_nav: HBoxContainer
+var drawer_open: bool = false
+var charts_open: bool = false
+var selected: int = 0
+var following: int = -1             ## tenu à jour par main.gd
+var _nav_at: int = -1
+var _frame_tween: Tween
 var right: PanelContainer
 var charts_box: HBoxContainer
 var top: PanelContainer
@@ -39,6 +64,10 @@ var btn_pause: Button
 var btn_reset: Button
 var scen_opt: OptionButton
 var speed_lbl: Label
+var speed_slider: HSlider
+var weather_opt: OptionButton
+var zone_lbl: RichTextLabel
+var fishing_lbl: RichTextLabel      ## onglet Pêche : état, matériel et intentions de chacun
 var vals: Dictionary = {}           ## libellé -> Label
 var state_pill: Label
 var coop_bar: ProgressBar
@@ -91,30 +120,20 @@ func setup(s: Simulation) -> void:
 # CONSTRUCTION
 # ---------------------------------------------------------------------------
 
-func _panel_style(alpha: float = 0.95) -> StyleBoxFlat:
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(C_PANEL, alpha)
-	sb.set_corner_radius_all(8)
-	sb.set_content_margin_all(10)
-	return sb
-
-
 func _build() -> void:
-	var th := Theme.new()
-	th.default_font_size = 14
-	th.set_stylebox("panel", "PanelContainer", _panel_style())
-	th.set_color("font_color", "Label", C_TEXT)
-	th.set_color("default_color", "RichTextLabel", C_TEXT)
-	th.set_color("font_color", "CheckBox", C_TEXT)
 	root = Control.new()
-	root.theme = th
+	root.theme = UiKit.theme()
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(root)
-	_build_top()
-	_build_left()
+	_build_corners()
+	_build_nav()
+	_build_transport()
 	_build_right()
 	_build_charts()
+	_build_overlays()
+	root.resized.connect(_layout)
+	_layout()
 
 
 func _anchor(c: Control, l: float, t: float, r: float, b: float, ol: float, ot: float, orr: float, ob: float) -> void:
@@ -137,98 +156,224 @@ func _btn(text: String, cb: Callable, tip: String = "") -> Button:
 	return b
 
 
-func _build_top() -> void:
+func _build_corners() -> void:
+	var m := float(UiKit.MARGIN)
+	sky = CornerWidgets.SkyCard.new()
+	_anchor(sky, 0, 0, 0, 0, m, m, m, m)
+	root.add_child(sky)
+	agent_card = CornerWidgets.AgentCard.new()
+	_anchor(agent_card, 0, 1, 0, 1, m, -m, m, -m)
+	agent_card.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	agent_card.step_agent.connect(func(by): select_agent(posmod(selected + by, sim.fishers.size())))
+	agent_card.follow.connect(func(id): follow_requested.emit(-1 if following == id else id))
+	root.add_child(agent_card)
+
+
+func _build_nav() -> void:
+	var m := float(UiKit.MARGIN)
 	top = PanelContainer.new()
-	top.add_theme_stylebox_override("panel", _panel_style(0.92))
-	_anchor(top, 0, 0, 1, 0, 8, 8, -8, 52)
+	top.add_theme_stylebox_override("panel", UiKit.box(UiKit.BG, UiKit.RADIUS, 6, 6))
+	_anchor(top, 1, 0, 1, 0, -m, m, -m, m)
+	top.grow_horizontal = Control.GROW_DIRECTION_BEGIN
 	root.add_child(top)
-	var h := HBoxContainer.new()
-	h.add_theme_constant_override("separation", 10)
+	var h := UiKit.cols(4)
 	top.add_child(h)
-	var title := Label.new()
-	title.text = "FILETS · lac de Vellmor"
-	title.add_theme_font_size_override("font_size", 19)
-	title.add_theme_color_override("font_color", C_ACCENT)
-	h.add_child(title)
+	for i in NAV.size():
+		var b := _btn(NAV[i][0], _on_nav.bind(i), "%s (touche %d)" % [NAV[i][2], i + 1])
+		b.toggle_mode = true
+		b.add_theme_stylebox_override("normal", UiKit.box(Color(0, 0, 0, 0), 7, 10, 5))
+		h.add_child(b)
+		nav_btns.append(b)
+
+
+func _build_transport() -> void:
+	var m := float(UiKit.MARGIN)
+	transport = PanelContainer.new()
+	transport.add_theme_stylebox_override("panel", UiKit.box(UiKit.BG, UiKit.RADIUS, 6, 6))
+	_anchor(transport, 1, 1, 1, 1, -m, -m, -m, -m)
+	transport.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	transport.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	root.add_child(transport)
+	var h := UiKit.cols(6)
+	transport.add_child(h)
 	scen_opt = OptionButton.new()
 	for c in ["A", "B", "C"]:
 		scen_opt.add_item(str(Simulation.SCENARIOS[c]["nom"]))
 	scen_opt.add_item("Personnalisé")
-	scen_opt.tooltip_text = "Changer de scénario réinitialise la simulation avec les mêmes paramètres de lac et de population."
+	scen_opt.tooltip_text = "Scénario de la prochaine partie : même lac, mêmes pêcheurs, seule l'institution change."
 	scen_opt.focus_mode = Control.FOCUS_NONE
 	scen_opt.item_selected.connect(_on_scenario_selected)
 	h.add_child(scen_opt)
-	btn_start = _btn("▶ Démarrer", _on_start, "Lance la simulation (Espace)")
-	btn_start.add_theme_color_override("font_color", C_GOOD)
+	btn_start = _btn("▶  Démarrer", _on_start, "Lance la simulation (Espace)")
+	btn_start.add_theme_stylebox_override("normal", UiKit.box(Color(C_ACCENT, 0.85), 7, 14, 5))
+	btn_start.add_theme_stylebox_override("hover", UiKit.box(C_ACCENT, 7, 14, 5))
+	btn_start.add_theme_color_override("font_color", Color(0.02, 0.08, 0.09))
+	btn_start.add_theme_color_override("font_hover_color", Color(0.02, 0.08, 0.09))
 	h.add_child(btn_start)
 	btn_pause = _btn("Pause", _on_pause, "Met en pause ou reprend (Espace)")
 	btn_pause.custom_minimum_size.x = 92
 	h.add_child(btn_pause)
-	btn_reset = _btn("↺ Réinitialiser", _on_reset, "Repart du jour 0 avec les paramètres choisis")
+	btn_reset = _btn("↺", _on_reset, "Repart du jour 1 avec les réglages choisis ; on peut alors changer de scénario")
 	h.add_child(btn_reset)
-	var sl := Label.new()
-	sl.text = "Vitesse"
-	h.add_child(sl)
-	var speed := HSlider.new()
-	speed.min_value = 0.02
-	speed.max_value = 1.0
-	speed.step = 0.01
-	speed.value = float(sim.params["speed"])
-	speed.custom_minimum_size = Vector2(130, 20)
-	speed.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	speed.focus_mode = Control.FOCUS_NONE
+	speed_slider = HSlider.new()
+	speed_slider.min_value = 0.002
+	speed_slider.max_value = 1.0
+	speed_slider.step = 0.002
+	speed_slider.exp_edit = true
+	speed_slider.value = float(sim.params["speed"])
+	speed_slider.custom_minimum_size = Vector2(110, 20)
+	speed_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	speed_slider.focus_mode = Control.FOCUS_NONE
+	speed_slider.tooltip_text = "Vitesse, en jours simulés par seconde"
 	var on_speed := func(v: float) -> void:
 		sim.params["speed"] = v
 		_update_speed_lbl()
-	speed.value_changed.connect(on_speed)
-	h.add_child(speed)
-	speed_lbl = Label.new()
-	speed_lbl.custom_minimum_size.x = 92
-	speed_lbl.add_theme_color_override("font_color", C_MUTED)
+	speed_slider.value_changed.connect(on_speed)
+	h.add_child(speed_slider)
+	speed_lbl = UiKit.label("", UiKit.T_SMALL, C_MUTED)
+	speed_lbl.custom_minimum_size.x = 62
 	h.add_child(speed_lbl)
 	_update_speed_lbl()
-	h.add_child(_btn("☀ Sécheresse", func(): sim.drought(), "Choc ponctuel : divise le stock par deux"))
-	h.add_child(_btn("Comparer A · B · C", _on_compare, "Lance les trois scénarios en accéléré avec les mêmes paramètres"))
-	var sp := Control.new()
-	sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	h.add_child(sp)
-	lbl_ai = Label.new()
-	lbl_ai.add_theme_color_override("font_color", Color("9fd8cf"))
-	lbl_ai.add_theme_font_size_override("font_size", 13)
-	h.add_child(lbl_ai)
-	h.add_child(_btn("Cinéma (C)", func(): cinema_requested.emit(), "Mode présentation : la caméra se promène toute seule, l'interface disparaît (C ou Échap pour quitter)"))
-	h.add_child(_btn("Vue", func(): reset_view_requested.emit(), "Vue d'ensemble (R)"))
-	h.add_child(_btn("Masquer (H)", toggle_ui, "Masque les panneaux pour voir la scène 3D (touche H)"))
-	cinema_hint = Label.new()
-	cinema_hint.text = "Mode cinéma · C ou Échap pour revenir"
-	cinema_hint.add_theme_color_override("font_color", Color(1, 1, 1, 0.75))
+
+
+func _build_overlays() -> void:
+	lbl_ai = sky.note
+	cinema_hint = UiKit.label("", UiKit.T_BODY, Color(1, 1, 1, 0.75))
 	cinema_hint.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.8))
-	cinema_hint.add_theme_font_size_override("font_size", 14)
 	_anchor(cinema_hint, 0, 1, 0, 1, 16, -34, 400, -10)
 	cinema_hint.visible = false
 	root.add_child(cinema_hint)
 	# Bandeau d'attente : dit au spectateur que la pause est voulue (un modèle réfléchit).
 	wait_banner = PanelContainer.new()
-	var wsb := _panel_style(0.9)
+	var wsb := UiKit.panel()
 	wsb.border_color = C_ACCENT
-	wsb.set_border_width_all(2)
-	wsb.set_content_margin_all(12)
 	wait_banner.add_theme_stylebox_override("panel", wsb)
-	_anchor(wait_banner, 0.5, 0, 0.5, 0, -330, 64, 330, 64)
+	_anchor(wait_banner, 0.5, 0, 0.5, 0, -260, 64, 260, 64)
 	wait_banner.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	wait_banner.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	wait_banner.visible = false
-	wait_lbl = Label.new()
+	wait_lbl = UiKit.label("", UiKit.T_LEAD)
 	wait_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	wait_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	wait_lbl.add_theme_font_size_override("font_size", 17)
 	wait_banner.add_child(wait_lbl)
 	root.add_child(wait_banner)
 
 
+# ---------------------------------------------------------------------------
+# VOLETS
+# ---------------------------------------------------------------------------
+
+func _on_nav(i: int) -> void:
+	if NAV[i][0] == "Courbes":
+		charts_open = not charts_open
+		_layout()
+		return
+	if drawer_open and _nav_at == i:
+		close_panel()
+	else:
+		open_panel(NAV[i][1][0])
+
+
+## Ouvre le volet sur un onglet, par son nom.
+func open_panel(tab: String) -> void:
+	for i in NAV.size():
+		if tab in NAV[i][1]:
+			_nav_at = i
+	drawer_open = true
+	tabs.current_tab = tabs.get_tab_idx_from_control(tabs.get_node(tab))
+	for b in sub_nav.get_children():
+		b.visible = str(b.get_meta("tab")) in NAV[_nav_at][1]
+		(b as Button).set_pressed_no_signal(b.get_meta("tab") == tab)
+	_layout()
+	_refresh_fast()
+
+
+func close_panel() -> void:
+	drawer_open = false
+	_nav_at = -1
+	_layout()
+
+
+## Place les volets selon ce qui est ouvert, et recentre la vue dans la partie libre de l'écran.
+func _layout() -> void:
+	var m := float(UiKit.MARGIN)
+	right.visible = ui_visible and drawer_open
+	charts_box.visible = ui_visible and charts_open
+	charts_box.offset_right = -(DRAWER_W + 2.0 * m) if drawer_open else -m
+	# Fenêtre étroite : seulement les courbes qui tiennent, le stock d'abord
+	var free: float = root.size.x + charts_box.offset_right - charts_box.offset_left
+	var fits: int = clampi(int((free + 8.0) / 208.0), 1, 3) if root.size.x > 0.0 else 3
+	for i in 3:
+		[chart_stock, chart_coop, chart_harvest][i].visible = i < fits
+	for c in [sky, agent_card, top, transport]:
+		c.visible = ui_visible
+	for i in nav_btns.size():
+		nav_btns[i].set_pressed_no_signal(charts_open if NAV[i][0] == "Courbes" else i == _nav_at)
+	_reframe()
+
+
+func _reframe() -> void:
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	if cam == null or not cam.has_method("reset_view"):
+		return
+	var goal := Vector2.ZERO
+	if ui_visible and root.size.y > 0.0:
+		# Largeur et hauteur vues à la distance 1, multipliées par la moitié de ce que cachent les volets
+		var tall: float = 2.0 * tan(deg_to_rad(cam.get("fov")) * 0.5)
+		if drawer_open:
+			goal.x = tall * (DRAWER_W + UiKit.MARGIN) / root.size.y * 0.5
+		if charts_open:
+			goal.y = -tall * CHARTS_H / root.size.y * 0.5
+	if _frame_tween:
+		_frame_tween.kill()
+	var from: Vector2 = cam.get("frame_offset")
+	var move := func(v: Vector2) -> void:
+		cam.set("frame_offset", v)
+		cam.call("_apply")
+	_frame_tween = create_tween()
+	_frame_tween.tween_method(move, from, goal, 0.35).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+
+
+func select_agent(id: int) -> void:
+	if id < 0 or id >= sim.fishers.size():
+		return
+	selected = id
+	agent_card.id = id
+	if following >= 0 and following != id:
+		follow_requested.emit(id)
+	agent_selected.emit(id)
+	_refresh_fast()
+
+
+## Ce que fait un pêcheur en ce moment, en une phrase.
+func doing(id: int) -> String:
+	var f := sim.fishers[id]
+	if f.busy:
+		return "réfléchit à sa sortie"
+	if sim.fishing == null:
+		return "en mer" if sim.time_days < f.at_sea_until and f.trip_id > 0 else "à terre"
+	var a := sim.fishing.anglers[id]
+	if a.out:
+		if a.stall >= 0 and a.state in [Angler.St.TRADE, Angler.St.WALK_STALL]:
+			return "%s : %s" % ["marchande" if a.state == Angler.St.TRADE else "marche vers", sim.stall_name(a.stall)]
+		var where: String = (", " + str(Tuning.ZONES[a.zone]["nom"])) if a.zone >= 0 else ""
+		return str(Angler.ST_LABEL[a.state]) + where
+	if a.resting_day == sim.current_day():
+		return "à terre : " + a.plan_why
+	if f.fished_day == sim.current_day():
+		return "à la maison, journée finie"
+	if a.plan_why == "":
+		return "à terre"
+	return "sortira vers %d h, %s" % [int(a.depart_at * 24), a.plan_why]
+
+
 func _update_speed_lbl() -> void:
 	var v: float = float(sim.params["speed"])
-	speed_lbl.text = "%.2f j/s" % v
+	speed_lbl.text = ("%.3f j/s" if v < 0.02 else "%.2f j/s") % v
+
+
+func set_speed(v: float) -> void:
+	speed_slider.value = v
 
 
 func _row(grid: GridContainer, label: String, key: String) -> Label:
@@ -248,63 +393,23 @@ func _row(grid: GridContainer, label: String, key: String) -> Label:
 	return v
 
 
-func _bar(col: Color) -> ProgressBar:
-	var pb := ProgressBar.new()
-	pb.min_value = 0
-	pb.max_value = 100
-	pb.show_percentage = false
-	pb.custom_minimum_size.y = 8
-	var fill := StyleBoxFlat.new()
-	fill.bg_color = col
-	fill.set_corner_radius_all(3)
-	var bg := StyleBoxFlat.new()
-	bg.bg_color = Color(1, 1, 1, 0.08)
-	bg.set_corner_radius_all(3)
-	pb.add_theme_stylebox_override("fill", fill)
-	pb.add_theme_stylebox_override("background", bg)
-	return pb
-
-
 func _section(parent: Control, text: String) -> void:
-	var l := Label.new()
-	l.text = text.to_upper()
-	l.add_theme_font_size_override("font_size", 11)
-	l.add_theme_color_override("font_color", C_ACCENT)
-	parent.add_child(l)
+	parent.add_child(UiKit.section(text))
 
 
-func _build_left() -> void:
-	left = PanelContainer.new()
-	_anchor(left, 0, 0, 0, 1, 8, 60, 296, -8)
-	root.add_child(left)
-	var scroll := ScrollContainer.new()
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	left.add_child(scroll)
-	var v := VBoxContainer.new()
-	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	v.add_theme_constant_override("separation", 6)
-	scroll.add_child(v)
-	_section(v, "Indicateurs en direct")
-	var hs := HBoxContainer.new()
-	var sl := Label.new()
-	sl.text = "État du lac"
-	sl.add_theme_color_override("font_color", C_MUTED)
-	sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	hs.add_child(sl)
-	state_pill = Label.new()
-	state_pill.add_theme_font_size_override("font_size", 15)
-	var ps := StyleBoxFlat.new()
-	ps.set_corner_radius_all(10)
-	ps.content_margin_left = 12
-	ps.content_margin_right = 12
-	ps.content_margin_top = 2
-	ps.content_margin_bottom = 2
-	state_pill.add_theme_stylebox_override("normal", ps)
+## Volet Lac : la ressource, les coins de pêche, la règle commune et les villages.
+func _build_lake() -> Control:
+	var made := UiKit.scroller("Lac", 7)
+	var v: VBoxContainer = made[1]
+	_section(v, "État du lac")
+	var hs := UiKit.cols()
+	state_pill = UiKit.label("", UiKit.T_LEAD, Color(0.05, 0.07, 0.09))
+	state_pill.add_theme_stylebox_override("normal", UiKit.box(C_GOOD, 9, 12, 2))
 	hs.add_child(state_pill)
 	v.add_child(hs)
 	var g := GridContainer.new()
 	g.columns = 2
-	g.add_theme_constant_override("v_separation", 3)
+	g.add_theme_constant_override("v_separation", 4)
 	v.add_child(g)
 	_row(g, "Jour simulé", "jour")
 	_row(g, "Stock de poissons", "stock")
@@ -315,49 +420,40 @@ func _build_left() -> void:
 	_row(g, "Pression (hier)", "pression").tooltip_text = "Prélevé ÷ régénéré la veille : au-dessus de 1, le stock baisse."
 	_row(g, "Pêcheurs actifs", "actifs")
 	_row(g, "Règle commune", "regle")
-	_row(g, "Saison · météo", "meteo").tooltip_text = "Visuel uniquement : la météo et les saisons ne modifient pas le modèle (seule la sécheresse vient de la simulation)."
-	var cl := Label.new()
-	cl.add_theme_font_size_override("font_size", 13)
-	v.add_child(cl)
-	vals["coop"] = cl
-	coop_bar = _bar(Color("b28cf0"))
-	v.add_child(coop_bar)
-	var rl := Label.new()
-	rl.add_theme_font_size_override("font_size", 13)
-	v.add_child(rl)
-	vals["respect"] = rl
-	resp_bar = _bar(C_GOOD)
-	v.add_child(resp_bar)
+	var wl := _row(g, "Saison · météo", "meteo")
+	wl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	zone_lbl = UiKit.rich()
+	zone_lbl.tooltip_text = "Densité réelle de chaque coin de pêche. Les pêcheurs ne la connaissent pas."
+	v.add_child(zone_lbl)
 	_section(v, "Norme collective")
-	norm_lbl = RichTextLabel.new()
-	norm_lbl.bbcode_enabled = true
-	norm_lbl.fit_content = true
-	norm_lbl.scroll_active = false
-	norm_lbl.add_theme_font_size_override("normal_font_size", 12)
-	norm_lbl.add_theme_font_size_override("bold_font_size", 12)
+	norm_lbl = UiKit.rich()
 	v.add_child(norm_lbl)
+	vals["coop"] = UiKit.label("")
+	v.add_child(vals["coop"])
+	coop_bar = UiKit.bar(Color("a98ae0"))
+	v.add_child(coop_bar)
+	vals["respect"] = UiKit.label("")
+	v.add_child(vals["respect"])
+	resp_bar = UiKit.bar(C_GOOD)
+	v.add_child(resp_bar)
 	_section(v, "Villages")
 	for i in Simulation.HAMLETS.size():
-		var r := RichTextLabel.new()
-		r.bbcode_enabled = true
-		r.fit_content = true
-		r.scroll_active = false
-		r.add_theme_font_size_override("normal_font_size", 12)
-		r.add_theme_font_size_override("bold_font_size", 13)
+		var r := UiKit.rich()
 		v.add_child(r)
 		village_lbls.append(r)
+	return made[0]
 
 
 func _build_charts() -> void:
 	charts_box = HBoxContainer.new()
 	charts_box.add_theme_constant_override("separation", 8)
-	_anchor(charts_box, 0, 1, 1, 1, 304, -222, -386, -8)
+	_anchor(charts_box, 0, 1, 1, 1, 300 + 3 * UiKit.MARGIN, -CHARTS_H - 64, -UiKit.MARGIN, -64)
 	charts_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	root.add_child(charts_box)
 	chart_stock = SeriesChart.new()
 	chart_stock.title = "Stock de poissons (kg)"
 	chart_coop = SeriesChart.new()
-	chart_coop.title = "Coopération et respect des règles (%)"
+	chart_coop.title = "Coopération et respect (%)"
 	chart_coop.y_max = 100
 	chart_coop.y_suffix = " %"
 	chart_harvest = SeriesChart.new()
@@ -373,45 +469,74 @@ func _log_box(title: String) -> RichTextLabel:
 	r.bbcode_enabled = true
 	r.scroll_following = true
 	r.selection_enabled = true
-	r.add_theme_font_size_override("normal_font_size", 12)
-	r.add_theme_font_size_override("bold_font_size", 12)
-	r.add_theme_font_size_override("italics_font_size", 12)
 	return r
 
 
 func _build_right() -> void:
+	var m := float(UiKit.MARGIN)
 	right = PanelContainer.new()
-	_anchor(right, 1, 0, 1, 1, -378, 60, -8, -8)
+	_anchor(right, 1, 0, 1, 1, -DRAWER_W - m, 60, -m, -64)
 	root.add_child(right)
+	var frame := UiKit.rows(10)
+	right.add_child(frame)
+	var head := UiKit.cols(4)
+	frame.add_child(head)
+	sub_nav = UiKit.cols(4)
+	sub_nav.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	head.add_child(sub_nav)
+	for group in NAV:
+		for t in group[1]:
+			var b := _btn(t, open_panel.bind(t))
+			b.toggle_mode = true
+			b.set_meta("tab", t)
+			b.add_theme_stylebox_override("normal", UiKit.box(Color(0, 0, 0, 0), 7, 10, 5))
+			b.text_overrun_behavior = TextServer.OVERRUN_NO_TRIMMING
+			sub_nav.add_child(b)
+	head.add_child(_btn("✕", close_panel, "Fermer (Échap)"))
 	tabs = TabContainer.new()
-	tabs.add_theme_font_size_override("font_size", 12)
-	right.add_child(tabs)
+	tabs.tabs_visible = false
+	tabs.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	frame.add_child(tabs)
+	var made := UiKit.scroller("Marché")
+	market_panel = MarketPanel.new()
+	market_panel.setup(sim)
+	made[1].add_child(market_panel)
+	tabs.add_child(made[0])
+	tabs.add_child(_build_table())
+	fishing_lbl = _log_box("Sorties")
+	fishing_lbl.scroll_following = false
+	tabs.add_child(fishing_lbl)
+	tabs.add_child(_build_lake())
 	feed = _log_box("Journal")
 	tabs.add_child(feed)
 	council_log = _log_box("Conseil")
 	tabs.add_child(council_log)
+	tabs.add_child(_build_experiments())
+	tabs.add_child(_build_monitoring())
+	tabs.add_child(_build_model())
+	tabs.add_child(_build_params())
+	_fit_width(tabs)
+
+
+func _build_table() -> Tree:
 	table = Tree.new()
 	table.name = "Pêcheurs"
 	table.columns = 7
 	table.hide_root = true
 	table.column_titles_visible = true
-	table.add_theme_font_size_override("font_size", 12)
-	table.add_theme_font_size_override("title_button_font_size", 11)
+	table.add_theme_font_size_override("font_size", UiKit.T_BODY)
+	table.add_theme_font_size_override("title_button_font_size", UiKit.T_SMALL)
+	table.add_theme_constant_override("item_margin", 2)
+	table.add_theme_constant_override("h_separation", 2)
 	var heads := ["Pêcheur", "Cerveau", "Profil", "Annoncé", "Réel", "Rép.", "Argent"]
-	var widths := [84, 62, 58, 52, 40, 40, 52]
+	var widths := [70, 56, 60, 60, 40, 46, 60]
 	for i in heads.size():
 		table.set_column_title(i, heads[i])
 		table.set_column_expand(i, i == 0)
 		table.set_column_clip_content(i, true)
 		table.set_column_custom_minimum_width(i, widths[i])
-	tabs.add_child(table)
-	tabs.add_child(_build_monitoring())
-	tabs.add_child(_build_params())
-	tabs.add_child(_build_experiments())
-	tabs.add_child(_build_model())
-	_fit_width(right)
-	_style_scrollbars(right)
-	_style_scrollbars(left)
+	table.item_selected.connect(func(): select_agent(int(table.get_selected().get_metadata(0))))
+	return table
 
 
 ## Fait tenir le panneau dans sa largeur : les textes longs reviennent à la ligne au lieu
@@ -430,46 +555,25 @@ func _fit_width(n: Node) -> void:
 		_fit_width(c)
 
 
-## Barres de défilement larges, toujours visibles, faciles à attraper à la souris.
-func _style_scrollbars(n: Node) -> void:
-	for c in n.get_children():
-		var bar: VScrollBar = null
-		if c is ScrollContainer:
-			(c as ScrollContainer).vertical_scroll_mode = ScrollContainer.SCROLL_MODE_SHOW_ALWAYS
-			bar = (c as ScrollContainer).get_v_scroll_bar()
-		elif c is RichTextLabel:
-			bar = (c as RichTextLabel).get_v_scroll_bar()
-		if bar != null:
-			bar.custom_minimum_size.x = 14
-			var track := StyleBoxFlat.new()
-			track.bg_color = Color(1, 1, 1, 0.06)
-			track.set_corner_radius_all(6)
-			var grab := StyleBoxFlat.new()
-			grab.bg_color = Color(C_ACCENT, 0.55)
-			grab.set_corner_radius_all(6)
-			var grab_hi := grab.duplicate() as StyleBoxFlat
-			grab_hi.bg_color = Color(C_ACCENT, 0.9)
-			bar.add_theme_stylebox_override("scroll", track)
-			bar.add_theme_stylebox_override("grabber", grab)
-			bar.add_theme_stylebox_override("grabber_highlight", grab_hi)
-			bar.add_theme_stylebox_override("grabber_pressed", grab_hi)
-		_style_scrollbars(c)
-
-
 func _build_params() -> Control:
-	var scroll := ScrollContainer.new()
-	scroll.name = "Paramètres"
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	var v := VBoxContainer.new()
-	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	v.add_theme_constant_override("separation", 7)
-	scroll.add_child(v)
+	var made := UiKit.scroller("Paramètres")
+	var scroll: ScrollContainer = made[0]
+	var v: VBoxContainer = made[1]
 	var note := Label.new()
 	note.text = "★ s'applique tout de suite. Les autres réglages s'appliquent au bouton « Appliquer et réinitialiser »."
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD
 	note.add_theme_color_override("font_color", C_MUTED)
-	note.add_theme_font_size_override("font_size", 12)
+	note.add_theme_font_size_override("font_size", UiKit.T_SMALL)
 	v.add_child(note)
+	_section(v, "En direct")
+	var live := HFlowContainer.new()
+	live.add_child(_btn("Sécheresse", func(): sim.drought(), "Choc ponctuel : divise le stock par deux"))
+	live.add_child(_btn("Cinéma", func(): cinema_requested.emit(), "La caméra se promène toute seule, l'interface disparaît (touche C)"))
+	live.add_child(_btn("Vue d'ensemble", func(): reset_view_requested.emit(), "Recadre tout le lac (touche R)"))
+	live.add_child(_btn("Masquer l'interface", toggle_ui, "Touche H"))
+	v.add_child(live)
+	var keys := UiKit.label("Espace : lecture · 1 à 7 : panneaux · F : suivre un pêcheur · R : vue d'ensemble · C : cinéma · H : masquer · F11 : plein écran. Un clic sur un pêcheur le choisit.", UiKit.T_SMALL, C_MUTED)
+	v.add_child(keys)
 	_section(v, "Lac")
 	_slider(v, "regen_rate", "★ Taux de régénération r (par jour)", 0.05, 0.8, 0.01, true)
 	_slider(v, "capacity", "Capacité maximale K (kg)", 4000, 20000, 1000, false)
@@ -493,7 +597,21 @@ func _build_params() -> Control:
 	var vis := _check(v, "visible", "★ Prises visibles au débarcadère (surveillance)")
 	vis.toggled.connect(func(_b): _mark_custom())
 	_spin(v, "council_every", "★ Conseil tous les N jours", 1, 10, true)
-	_section(v, "Affichage (visuel uniquement)")
+	_section(v, "Pêche et météo")
+	var real := CheckBox.new()
+	real.text = "Pêche réaliste (météo active, zones, touches incertaines, matériel)"
+	real.button_pressed = bool(sim.params["realistic_fishing"])
+	real.set_meta("key", "realistic_fishing")
+	real.tooltip_text = "Décoché : modèle d'origine, où chaque sortie rapporte toujours la prise voulue (dans la limite du lac)."
+	real.toggled.connect(func(b): pending["realistic_fishing"] = b)
+	v.add_child(real)
+	var mk := CheckBox.new()
+	mk.text = "Marché de village (la Halle, étals rivaux, cours variables)"
+	mk.button_pressed = bool(sim.params["village_market"])
+	mk.set_meta("key", "village_market")
+	mk.tooltip_text = "Décoché : chaque prise est vendue dès le retour au ponton, comme avant. Demande la pêche réaliste."
+	mk.toggled.connect(func(b): pending["village_market"] = b)
+	v.add_child(mk)
 	var qo := OptionButton.new()
 	for q in ["Basse (PC modeste)", "Moyenne", "Haute"]:
 		qo.add_item(q)
@@ -507,19 +625,21 @@ func _build_params() -> Control:
 	qo.item_selected.connect(on_q)
 	_labeled(v, "★ Qualité graphique", qo)
 	var wo := OptionButton.new()
-	var wmodes := ["auto", "beau", "nuageux", "pluie", "brume", "neige"]
-	for wname in ["Automatique (change chaque jour)", "Toujours beau", "Nuageux", "Pluie", "Brume", "Neige"]:
-		wo.add_item(wname)
+	weather_opt = wo
+	for w in WEATHER_CHOICES:
+		wo.add_item(w[0])
 	wo.focus_mode = Control.FOCUS_NONE
 	var on_w := func(i: int) -> void:
 		if atmo:
-			atmo.weather_mode = wmodes[i]
+			atmo.weather_mode = WEATHER_CHOICES[i][1]
+		sim.force_weather(WEATHER_CHOICES[i][2])
 	wo.item_selected.connect(on_w)
-	_labeled(v, "★ Météo", wo)
+	_labeled(v, "★ Météo (agit sur la pêche réaliste)", wo)
 	var sc := CheckBox.new()
-	sc.text = "★ Saisons (couleurs, feuillage, neige)"
+	sc.text = "★ Saisons (couleurs, neige ; température de l'eau à la prochaine partie)"
 	sc.button_pressed = true
 	var on_sc := func(b: bool) -> void:
+		sim.params["seasons"] = b
 		if atmo:
 			atmo.seasons_enabled = b
 	sc.toggled.connect(on_sc)
@@ -529,6 +649,7 @@ func _build_params() -> Control:
 	ss.max_value = 120
 	ss.value = 20
 	var on_ss := func(x: float) -> void:
+		sim.params["season_length"] = int(x)
 		if atmo:
 			atmo.season_length = int(x)
 	ss.value_changed.connect(on_ss)
@@ -546,8 +667,6 @@ func _build_params() -> Control:
 	llm_info.fit_content = true
 	llm_info.scroll_active = false
 	llm_info.selection_enabled = true
-	llm_info.add_theme_font_size_override("normal_font_size", 12)
-	llm_info.add_theme_font_size_override("bold_font_size", 12)
 	v.add_child(llm_info)
 	var lb := HBoxContainer.new()
 	lb.add_child(_btn("Tester les connexions", _on_test_llm, "Envoie une petite requête à chaque fournisseur utilisé"))
@@ -558,7 +677,6 @@ func _build_params() -> Control:
 	llm_test_lbl.fit_content = true
 	llm_test_lbl.scroll_active = false
 	llm_test_lbl.selection_enabled = true
-	llm_test_lbl.add_theme_font_size_override("normal_font_size", 12)
 	v.add_child(llm_test_lbl)
 	var names := CheckBox.new()
 	names.text = "★ Afficher les noms des pêcheurs"
@@ -574,10 +692,17 @@ func _build_params() -> Control:
 	return scroll
 
 
+## [libellé, météo décorative du modèle d'origine, état de WeatherSystem ("" = automatique)]
+const WEATHER_CHOICES := [
+	["Automatique", "auto", ""], ["Toujours beau", "beau", "clair"], ["Nuageux", "nuageux", "couvert"], ["Pluie", "pluie", "pluie"],
+	["Grand vent", "nuageux", "vent"], ["Orage", "pluie", "orage"], ["Brume (modèle d'origine)", "brume", ""], ["Neige (modèle d'origine)", "neige", ""],
+]
+
+
 func _labeled(parent: Control, label: String, c: Control) -> void:
 	var l := Label.new()
 	l.text = label
-	l.add_theme_font_size_override("font_size", 12)
+	l.add_theme_font_size_override("font_size", UiKit.T_SMALL)
 	parent.add_child(l)
 	parent.add_child(c)
 
@@ -634,18 +759,14 @@ func _check(parent: Control, key: String, label: String) -> CheckBox:
 
 
 func _build_experiments() -> Control:
-	var scroll := ScrollContainer.new()
-	scroll.name = "Expériences"
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	var v := VBoxContainer.new()
-	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	v.add_theme_constant_override("separation", 8)
-	scroll.add_child(v)
+	var made := UiKit.scroller("Expériences")
+	var scroll: ScrollContainer = made[0]
+	var v: VBoxContainer = made[1]
 	_section(v, "Rejouer un run enregistré (sans LLM)")
 	var rintro := Label.new()
 	rintro.text = "Les runs du dossier runs/ du projet et vos derniers runs (mode synchrone) peuvent être rejoués : chaque pêcheur reçoit exactement la réponse que son modèle avait donnée, sans aucun appel ni quota."
 	rintro.autowrap_mode = TextServer.AUTOWRAP_WORD
-	rintro.add_theme_font_size_override("font_size", 12)
+	rintro.add_theme_font_size_override("font_size", UiKit.T_SMALL)
 	rintro.add_theme_color_override("font_color", C_MUTED)
 	v.add_child(rintro)
 	replay_opt = OptionButton.new()
@@ -658,14 +779,14 @@ func _build_experiments() -> Control:
 	v.add_child(rb)
 	replay_status = Label.new()
 	replay_status.autowrap_mode = TextServer.AUTOWRAP_WORD
-	replay_status.add_theme_font_size_override("font_size", 12)
+	replay_status.add_theme_font_size_override("font_size", UiKit.T_SMALL)
 	v.add_child(replay_status)
 	_fill_replays()
 	_section(v, "Comparer les scénarios")
 	var intro := Label.new()
 	intro.text = "Comparer A · B · C lance les trois scénarios en accéléré, avec exactement les mêmes paramètres de lac, de population et la même graine. Seule l'institution change."
 	intro.autowrap_mode = TextServer.AUTOWRAP_WORD
-	intro.add_theme_font_size_override("font_size", 12)
+	intro.add_theme_font_size_override("font_size", UiKit.T_SMALL)
 	intro.add_theme_color_override("font_color", C_MUTED)
 	v.add_child(intro)
 	var h := HBoxContainer.new()
@@ -680,7 +801,7 @@ func _build_experiments() -> Control:
 	h.add_child(_btn("Comparer A · B · C", _on_compare))
 	v.add_child(h)
 	compare_status = Label.new()
-	compare_status.add_theme_font_size_override("font_size", 12)
+	compare_status.add_theme_font_size_override("font_size", UiKit.T_SMALL)
 	compare_status.add_theme_color_override("font_color", C_MUTED)
 	v.add_child(compare_status)
 	chart_compare = SeriesChart.new()
@@ -693,16 +814,12 @@ func _build_experiments() -> Control:
 	exp_lbl.bbcode_enabled = true
 	exp_lbl.fit_content = true
 	exp_lbl.scroll_active = false
-	exp_lbl.add_theme_font_size_override("normal_font_size", 12)
-	exp_lbl.add_theme_font_size_override("bold_font_size", 12)
 	v.add_child(exp_lbl)
 	brain_lbl = RichTextLabel.new()
 	brain_lbl.bbcode_enabled = true
 	brain_lbl.fit_content = true
 	brain_lbl.scroll_active = false
 	brain_lbl.selection_enabled = true
-	brain_lbl.add_theme_font_size_override("normal_font_size", 12)
-	brain_lbl.add_theme_font_size_override("bold_font_size", 12)
 	v.add_child(brain_lbl)
 	_render_experiments()
 	return scroll
@@ -713,20 +830,14 @@ func _build_experiments() -> Control:
 # ---------------------------------------------------------------------------
 
 func _build_monitoring() -> Control:
-	var scroll := ScrollContainer.new()
-	scroll.name = "Monitoring"
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	var v := VBoxContainer.new()
-	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	v.add_theme_constant_override("separation", 6)
-	scroll.add_child(v)
+	var made := UiKit.scroller("Monitoring")
+	var scroll: ScrollContainer = made[0]
+	var v: VBoxContainer = made[1]
 	mon_sum = RichTextLabel.new()
 	mon_sum.bbcode_enabled = true
 	mon_sum.fit_content = true
 	mon_sum.scroll_active = false
 	mon_sum.selection_enabled = true
-	mon_sum.add_theme_font_size_override("normal_font_size", 12)
-	mon_sum.add_theme_font_size_override("bold_font_size", 12)
 	v.add_child(mon_sum)
 	var hb := HBoxContainer.new()
 	hb.add_child(_btn("Ouvrir le dossier des journaux", _open_log_dir))
@@ -737,7 +848,7 @@ func _build_monitoring() -> Control:
 	mon_list.hide_root = true
 	mon_list.column_titles_visible = true
 	mon_list.custom_minimum_size = Vector2(0, 210)
-	mon_list.add_theme_font_size_override("font_size", 11)
+	mon_list.add_theme_font_size_override("font_size", UiKit.T_SMALL)
 	mon_list.add_theme_font_size_override("title_button_font_size", 11)
 	var heads := ["Jour", "Pêcheur", "Source", "Décision"]
 	var widths := [34, 62, 58, 120]
@@ -754,9 +865,7 @@ func _build_monitoring() -> Control:
 	mon_detail.fit_content = true
 	mon_detail.scroll_active = false
 	mon_detail.selection_enabled = true
-	mon_detail.add_theme_font_size_override("normal_font_size", 11)
-	mon_detail.add_theme_font_size_override("bold_font_size", 11)
-	mon_detail.text = "[color=#93a4af]Cliquez sur une ligne pour voir ce que le modèle a reçu et répondu.[/color]"
+	mon_detail.text = "[color=#9fb0ba]Cliquez sur une ligne pour voir ce que le modèle a reçu et répondu.[/color]"
 	v.add_child(mon_detail)
 	_render_monitor_summary()
 	return scroll
@@ -808,16 +917,16 @@ func _on_mon_selected() -> void:
 	if src == "LLM":
 		t += " · %s · %.1f s · %d essai(s)" % [rec["modele"], float(rec["latence_ms"]) / 1000.0, int(rec["essais"])]
 	elif src == "secours":
-		t += "\n[color=#e3b23c]Le LLM n'a pas décidé : %s[/color]" % _esc(str(rec["raison_secours"]))
+		t += "\n[color=#eab548]Le LLM n'a pas décidé : %s[/color]" % _esc(str(rec["raison_secours"]))
 	t += "\n\n[b]Décision :[/b] " + _esc(str(rec["resume"]))
 	if float(rec["kg"]) >= 0 and float(rec["kg_regles"]) >= 0:
-		t += "\n[color=#93a4af]Les règles fixes auraient pris %d kg (écart %+d kg).[/color]" % [int(rec["kg_regles"]), int(float(rec["kg"]) - float(rec["kg_regles"]))]
+		t += "\n[color=#9fb0ba]Les règles fixes auraient pris %d kg (écart %+d kg).[/color]" % [int(rec["kg_regles"]), int(float(rec["kg"]) - float(rec["kg_regles"]))]
 	if str(rec["texte"]) != "":
 		t += "\n[b]%s :[/b] « %s »" % ["Parole" if rec["type"] == "conseil" else "Justification", _esc(str(rec["texte"]))]
 	if str(rec["brut"]) != "":
 		t += "\n\n[b]Réponse brute du modèle :[/b]\n[color=#b9c7cf]%s[/color]" % _esc(str(rec["brut"]).left(1500))
 	if str(rec["prompt"]) != "":
-		t += "\n\n[b]Ce que le modèle a reçu :[/b]\n[color=#93a4af]%s[/color]" % _esc(str(rec["prompt"]).left(2500))
+		t += "\n\n[b]Ce que le modèle a reçu :[/b]\n[color=#9fb0ba]%s[/color]" % _esc(str(rec["prompt"]).left(2500))
 	mon_detail.text = t
 
 
@@ -825,7 +934,7 @@ func _render_monitor_summary() -> void:
 	if mon_sum == null or sim == null:
 		return
 	var t := "[b]Qui décide vraiment ?[/b]\n"
-	t += "[color=#93a4af]Pour chaque village : part des décisions et des paroles réellement produites par le LLM. « Secours » = le LLM était prévu mais a échoué (erreur, quota, réponse illisible) : ce sont alors les règles fixes qui ont décidé.[/color]\n"
+	t += "[color=#9fb0ba]Pour chaque village : part des décisions et des paroles réellement produites par le LLM. « Secours » = le LLM était prévu mais a échoué (erreur, quota, réponse illisible) : ce sont alors les règles fixes qui ont décidé.[/color]\n"
 	var any := false
 	for h in Simulation.HAMLETS:
 		var m: Dictionary = sim.monitor_line(h)
@@ -835,22 +944,22 @@ func _render_monitor_summary() -> void:
 		var n: int = maxi(1, int(m["total"]))
 		var p_llm: int = int(round(100.0 * float(m["LLM"]) / n))
 		var p_sec: int = int(round(100.0 * float(m["secours"]) / n))
-		var col := "#5cc98a" if p_llm >= 80 else ("#e3b23c" if p_llm >= 40 else ("#93a4af" if int(m["règles"]) == n else "#e05a4f"))
+		var col := "#66cf95" if p_llm >= 80 else ("#eab548" if p_llm >= 40 else ("#9fb0ba" if int(m["règles"]) == n else "#f0705f"))
 		t += "\n[b]%s[/b] · %s\n" % [h, m["prevu"]]
 		if int(m["règles"]) == n:
-			t += "[color=#93a4af]Village témoin : %d décisions par règles fixes.[/color]\n" % n
+			t += "[color=#9fb0ba]Village témoin : %d décisions par règles fixes.[/color]\n" % n
 			continue
 		t += "[color=%s]LLM %d %%[/color] · secours %d %% · sur %d\n" % [col, p_llm, p_sec, n]
 		if int(m["LLM"]) > 0:
-			t += "[color=#93a4af]Réponse en %.1f s en moyenne" % (float(m["latence"]) / float(m["LLM"]) / 1000.0)
+			t += "[color=#9fb0ba]Réponse en %.1f s en moyenne" % (float(m["latence"]) / float(m["LLM"]) / 1000.0)
 			if int(m["ecart_n"]) > 0:
 				t += " · différent des règles dans %d %% des sorties (écart moyen %+d kg)" % [
 					int(round(100.0 * float(m["differe"]) / float(m["ecart_n"]))), int(round(float(m["ecart_kg"]) / float(m["ecart_n"])))]
 			t += "[/color]\n"
 	if not any:
-		t += "\n[color=#93a4af]Rien encore : démarrez la simulation.[/color]"
+		t += "\n[color=#9fb0ba]Rien encore : démarrez la simulation.[/color]"
 	if sim.log_dir != "":
-		t += "\n[color=#93a4af]Tout est aussi enregistré dans appels_llm.csv (prompt, réponse brute, source, durée).[/color]"
+		t += "\n[color=#9fb0ba]Tout est aussi enregistré dans appels_llm.csv (prompt, réponse brute, source, durée).[/color]"
 	mon_sum.text = t
 
 
@@ -914,9 +1023,6 @@ func _build_model() -> Control:
 	r.name = "Modèle"
 	r.bbcode_enabled = true
 	r.selection_enabled = true
-	r.add_theme_font_size_override("normal_font_size", 12)
-	r.add_theme_font_size_override("bold_font_size", 13)
-	r.add_theme_font_size_override("italics_font_size", 12)
 	r.text = MODEL_TEXT
 	return r
 
@@ -937,12 +1043,23 @@ La régénération est maximale à B = K/2 : c'est le rendement maximal durable 
 Chaque pêcheur choisit une prise voulue e. Il ramène :
    h = min(e, 0,06 · B, 250 kg)
 Quand le lac s'appauvrit, la même sortie rapporte moins (capturabilité proportionnelle au stock).
+[i]Pêche réaliste (par défaut)[/i] : e n'est plus qu'un objectif. Le lac est découpé en neuf coins et quatre espèces, chacun avec son propre stock logistique et une lente migration entre voisins. Une sortie enchaîne des lancers ; la chance de touche par instant est
+   1 − exp(−λ·dt),  λ ∝ Σ espèces (densité^0,65 × profondeur × appétit(heure, pression, pluie, clapot, eau) × appât) × précision × calme
+Puis le poisson mord, vole l'appât ou se méfie ; le ferrage peut venir trop tard ; au combat, la ligne casse si la tension la dépasse. L'exposant 0,65 rend le lac trompeur : les touches baissent moins vite que le stock. Appâts, ligne et énergie sont limités.
 La pression de pêche est le rapport prélevé / régénéré sur la journée : au-dessus de 1, le stock baisse.
 
-[b]3. Incitations[/b]
+[b]3. Incitations (modèle d'origine)[/b]
 • Frais : 110 pièces par jour. Les nouveaux venus démarrent endettés ; la dette croît de 1,5 % par jour.
 • Prix au marché du village : p = 2 / (1 + Q/220), Q = kg déjà vendus ce jour-là.
-• Chacun estime le stock à ±12 % près (observation imparfaite).
+• Chacun estime le stock à ±12 % près (observation imparfaite). En pêche réaliste, personne ne le mesure : chacun le déduit de ses touches passées, avec retard.
+
+[b]3 bis. Marché de village (par défaut, avec la pêche réaliste)[/b]
+Les foyers ne paient plus que 62 pièces de frais par jour, et la dette ne croît que de 0,5 % ; appâts, ligne, matériel, permis et repas s'achètent à part. Le poisson se vend à la Halle (trois étals rivaux, il faut y ramer) ou à l'étal du village (tout près, moins cher).
+   cours = base × rareté × (1 + 0,34 · tempête) × humeur
+   rareté = (arrivage normal / arrivage récent)^0,30, entre 0,72 et 1,65
+   prix = cours × goût de l'étal × (1 − marge) / (1 + caisses / profondeur)
+Chaque kilo vendu remplit la caisse et fait baisser le prix du suivant : si plusieurs pêcheurs déversent la même espèce, son prix s'effondre. Les habitants vident les caisses en un jour environ. Le poisson gardé perd de sa fraîcheur, surtout quand il fait chaud.
+Chacun ne lit que l'ardoise publique, recopiée quatre fois par jour, et ses souvenirs de prix. Il compare en pièces : vendre à la Halle, vendre au village, garder pour demain.
 
 [b]4. Comportements (agents à règles)[/b]
 • Prudents (familles anciennes) : visent 7 % du stock estimé divisé par le nombre de pêcheurs, et respectent toujours la règle votée.
@@ -975,7 +1092,7 @@ Mêmes K, r, stock initial, nombre de pêcheurs, part d'opportunistes et graine.
 
 [b]Limites[/b]
 Les valeurs des paramètres sont illustratives, choisies pour que durabilité et surexploitation soient toutes deux observables ; elles ne sont pas calibrées sur un lac réel et les résultats ne sont pas des résultats empiriques. Les comportements sont des hypothèses explicites, à discuter.
-La météo, les saisons et le cycle jour/nuit sont visuels : ils n'agissent pas sur le modèle. Seule la sécheresse (bouton ou jour programmé) divise réellement le stock ; l'eau qui baisse et l'herbe qui jaunit en sont l'illustration."""
+En pêche réaliste, la météo agit sur la clarté de l'eau, la houle, l'appétit du poisson et les décisions de sortie. Avec le modèle d'origine (et le rejeu des runs enregistrés avant cet ajout), météo et saisons sont purement visuelles. La sécheresse divise le stock dans les deux cas."""
 
 
 # ---------------------------------------------------------------------------
@@ -992,6 +1109,10 @@ func _unhandled_input(e: InputEvent) -> void:
 				_on_pause()
 		elif k == KEY_H:
 			toggle_ui()
+		elif k >= KEY_1 and k < KEY_1 + NAV.size() and ui_visible:
+			_on_nav(k - KEY_1)
+		elif k == KEY_ESCAPE and drawer_open and following < 0:
+			close_panel()
 		elif k == KEY_F11:   # plein écran (utile pour filmer en 1920×1080)
 			var full := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN
 			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if full else DisplayServer.WINDOW_MODE_FULLSCREEN)
@@ -1001,17 +1122,13 @@ func toggle_ui() -> void:
 	set_ui_visible(not ui_visible)
 
 
-func set_ui_visible(v: bool, keep_top: bool = true) -> void:
+func set_ui_visible(v: bool) -> void:
 	ui_visible = v
-	var cam_cinema: bool = get_viewport().get_camera_3d() != null and bool(get_viewport().get_camera_3d().get("cinema"))
-	top.visible = v or (keep_top and not cam_cinema)
-	cinema_hint.visible = cam_cinema
-	for c in [left, right, charts_box]:
-		c.visible = ui_visible
 	var cam := get_viewport().get_camera_3d()
-	if cam and cam.has_method("reset_view"):
-		cam.set("frame_offset", Vector2(0.04, -0.088) if ui_visible else Vector2.ZERO)
-		cam.call("_apply")
+	var cinema: bool = cam != null and bool(cam.get("cinema"))
+	cinema_hint.visible = not v
+	cinema_hint.text = "Mode cinéma · C ou Échap pour revenir" if cinema else "H : afficher l'interface"
+	_layout()
 
 
 func start_or_resume() -> void:
@@ -1041,6 +1158,9 @@ func _on_pause() -> void:
 
 func _update_buttons() -> void:
 	btn_start.disabled = sim.started
+	btn_start.visible = not sim.started
+	btn_pause.visible = sim.started
+	scen_opt.visible = not sim.started
 	btn_pause.disabled = not sim.started
 	btn_pause.text = "Pause" if (sim.running or not sim.started) else "▶ Reprendre"
 
@@ -1091,6 +1211,8 @@ func _sync_param_controls() -> void:
 				(n as OptionButton).select(["aucune", "hameau", "vallee"].find(str(sim.params["communication"])))
 			elif n is CheckBox and key == "visible":
 				(n as CheckBox).set_pressed_no_signal(bool(sim.params["visible"]))
+			elif n is CheckBox and key in ["realistic_fishing", "village_market"]:
+				(n as CheckBox).set_pressed_no_signal(bool(sim.params[key]))
 
 
 func _all_children(n: Node) -> Array:
@@ -1105,11 +1227,18 @@ func _on_reset_done() -> void:
 	var code: String = str(sim.params["scenario"])
 	scen_opt.select(maxi(0, SCEN_CODES.find(code)))
 	_update_buttons()
+	_sync_param_controls()
+	if weather_opt.selected > 0 and not sim.llm.replaying:
+		sim.force_weather(WEATHER_CHOICES[weather_opt.selected][2])   # le temps imposé survit à une réinitialisation
 	if mon_list:
 		mon_list.clear()
 		mon_list.create_item()
-		mon_detail.text = "[color=#93a4af]Cliquez sur une ligne pour voir ce que le modèle a reçu et répondu.[/color]"
+		mon_detail.text = "[color=#9fb0ba]Cliquez sur une ligne pour voir ce que le modèle a reçu et répondu.[/color]"
 		_mon_dirty = true
+	selected = mini(selected, sim.fishers.size() - 1)
+	agent_card.id = selected
+	table.clear()
+	market_panel.bind_run()
 	_refresh_fast()
 	_refresh_slow()
 
@@ -1121,7 +1250,7 @@ func _on_reset_done() -> void:
 func _on_compare() -> void:
 	if _batch_running:
 		return
-	tabs.current_tab = tabs.get_tab_idx_from_control(tabs.get_node("Expériences"))
+	open_panel("Expériences")
 	_run_compare()
 
 
@@ -1209,7 +1338,7 @@ func _render_experiments() -> void:
 		return
 	var t := "[b]Expériences de la session[/b]\n"
 	if experiments.is_empty():
-		t += "[color=#93a4af]Aucune pour l'instant. Chaque partie réinitialisée et chaque comparaison s'ajoutent ici.[/color]"
+		t += "[color=#9fb0ba]Aucune pour l'instant. Chaque partie réinitialisée et chaque comparaison s'ajoutent ici.[/color]"
 		exp_lbl.text = t
 		return
 	t += "[table=7][cell][b]Scén.[/b][/cell][cell][b]Jours[/b][/cell][cell][b]Stock[/b][/cell][cell][b]État[/b][/cell][cell][b]Prélevé[/b][/cell][cell][b]Coop.[/b][/cell][cell][b]Respect[/b][/cell]"
@@ -1220,7 +1349,7 @@ func _render_experiments() -> void:
 			int(float(e["preleve"]) / 1000.0), _pct(e["coop"]), _pct(e["respect"])]
 	t += "[/table]\n"
 	var last: Dictionary = experiments[-1]
-	t += "\n[color=#93a4af]Dernière : %s, graine %d, %d pêcheurs. Effondrement : %s. Jours en état durable : %d. Statut de la norme : %s.[/color]" % [
+	t += "\n[color=#9fb0ba]Dernière : %s, graine %d, %d pêcheurs. Effondrement : %s. Jours en état durable : %d. Statut de la norme : %s.[/color]" % [
 		last["source"], int(last["graine"]), int(last["pecheurs"]),
 		("jour %d" % int(last["effondrement"])) if int(last["effondrement"]) > 0 else "non", int(last["durable"]), last["statut"]]
 	exp_lbl.text = t
@@ -1247,12 +1376,12 @@ func _process(delta: float) -> void:
 func _on_event(kind: String, text: String) -> void:
 	if kind == "pensee" and not show_thoughts:
 		return
-	if kind == "vente":
+	if kind == "vente":       # détaillées dans le panneau Marché
 		return
-	var col: String = KIND_COLORS.get(kind, "#dbe4ea")
+	var col: String = KIND_COLORS.get(kind, "#eaf0f3")
 	var stamp := "J%d %02dh" % [sim.current_day() + 1, int(sim.day_fraction() * 24)]
 	var body := ("[i]" + text + "[/i]") if kind == "pensee" else text
-	feed.append_text("[color=#7d8d98]%s[/color] [color=%s]%s[/color]\n" % [stamp, col, body])
+	feed.append_text("[color=#8495a0]%s[/color] [color=%s]%s[/color]\n" % [stamp, col, body])
 	if feed.get_paragraph_count() > 500:
 		for i in 100:
 			feed.remove_paragraph(0)
@@ -1301,6 +1430,8 @@ func _refresh_fast() -> void:
 		return
 	var waiting := " · LLM…" if sim.is_waiting() else ""
 	_refresh_wait_banner()
+	_refresh_corners()
+	market_panel.refresh()
 	var status := "en pause" if sim.started and not sim.running else ("prêt" if not sim.started else "en cours")
 	vals["jour"].text = "J%d · %02dh · %s%s" % [sim.current_day() + 1, int(sim.day_fraction() * 24), status, waiting]
 	vals["stock"].text = "%s kg (%d %%)" % [_fmt_kg(sim.lake.stock), int(sim.lake.ratio() * 100)]
@@ -1358,9 +1489,69 @@ func _refresh_fast() -> void:
 			brain_txt = "[color=#9fd8cf]%s[/color] · " % sim.llm.label(str(sim.llm.assignment.get(Simulation.HAMLETS[i], LLMClient.HEURISTIC)))
 		village_lbls[i].text = "[color=#%s]■[/color] [b]%s[/b] · %d pêcheurs dont %d opport.\n%s%s kg aujourd'hui · argent moyen %d" % [
 			col.to_html(false), Simulation.HAMLETS[i], n, opp, brain_txt, _fmt_kg(kg), int(money / maxi(n, 1))]
-	_refresh_table()
-	_refresh_charts()
+	if table.is_visible_in_tree():
+		_refresh_table()
+	_refresh_fishing()
+	if charts_open:
+		_refresh_charts()
 	_refresh_llm_info()
+
+
+func _refresh_corners() -> void:
+	var mins: int = int(sim.day_fraction() * 24.0 * 60.0) / 10 * 10
+	sky.clock.text = "%02d:%02d" % [mins / 60, mins % 60]
+	sky.day.text = "jour %d%s" % [sim.current_day() + 1, "" if sim.running or not sim.started else " · pause"]
+	var r: float = sim.lake.ratio()
+	var st: String = sim.eco_state()
+	sky.lake.text = "Lac %d %%, %s" % [int(r * 100), st.to_lower()]
+	sky.lake_bar.value = r * 100.0
+	UiKit.tint_bar(sky.lake_bar, STATE_COLORS.get(st, C_MUTED))
+	if sim.weather != null:
+		var w := sim.weather
+		sky.icon.show_sky(w.cloud, w.rain, w.wind_speed, w.state == "orage", w.light < 0.12 and (w.day_frac < 0.25 or w.day_frac > 0.75))
+		sky.weather.text = w.label()
+		var baro := "stable" if absf(w.trend) < 1.5 else ("en hausse" if w.trend > 0.0 else "en baisse")
+		sky.detail.text = "%d °C · vent %d km/h · baromètre %s" % [int(round(w.air_temp)), int(w.wind_speed * 3.6), baro]
+	elif atmo != null:
+		sky.icon.show_sky(0.2 + 0.7 * atmo.rain_amount, atmo.rain_amount, 1.0, false, atmo.night > 0.5)
+		sky.weather.text = vals["meteo"].text
+		sky.detail.text = "Météo décorative (modèle d'origine)"
+	if selected < sim.fishers.size():
+		agent_card.show_fisher(sim, doing(selected), following == selected)
+
+
+func _refresh_fishing() -> void:
+	zone_lbl.visible = sim.fishing != null
+	if sim.fishing == null:
+		fishing_lbl.text = "[color=#9fb0ba]Modèle d'origine : pas de zones ni de matériel. Cochez « Pêche réaliste » dans les Paramètres, puis réinitialisez.[/color]"
+		return
+	var eco := sim.lake as LakeEcology
+	var z := "[color=#4cc2b0]Coins de pêche[/color]\n"
+	for i in eco.n_zones:
+		var r: float = eco.zone_ratio(i)
+		var col: Color = C_BAD if r < 0.25 else (C_WARN if r < 0.5 else C_GOOD)
+		var full: int = int(round(r * 10.0))
+		z += "[color=#%s]%s[/color][color=#3a474f]%s[/color] %s %d %%\n" % [col.to_html(false), "▮".repeat(full), "▮".repeat(10 - full), Tuning.ZONES[i]["nom"], int(r * 100)]
+	if zone_lbl.text != z:
+		zone_lbl.text = z
+	if not fishing_lbl.is_visible_in_tree():
+		return
+	var t := "[b]%s[/b]\n[color=#9fb0ba]Eau à %d °C. Ce que chaque pêcheur croit du lac vient de ses seules prises.[/color]\n" % [sim.weather.describe(), int(sim.weather.water_temp)]
+	for a in sim.fishing.anglers:
+		t += "\n[color=#%s][b]%s[/b][/color] · %s\n" % [Geo.VILLAGE_COLORS[a.village].lightened(0.3).to_html(false), a.nom, doing(a.id)]
+		if a.out and not a.errand:
+			t += "%d / %d kg · %d lancers · appât : %s\n" % [int(a.landed), int(a.wanted), int(a.counts["lancers"]), Tuning.BAITS[a.bait]["nom"]]
+		t += "[color=#9fb0ba]%s · croit le lac à %d %%[/color]\n" % [a.gear_text(), int(a.lake_belief * 100)]
+		if sim.halle != null:
+			var plus: Array[String] = []
+			for g in a.gear:
+				plus.append(str(Tuning.GEAR[g]["nom"]))
+			t += "[color=#9fb0ba]vivier : %s%s%s[/color]\n" % [a.hold_text(), " · " + ", ".join(plus) if plus.size() > 0 else "",
+				" · permis de la Grande Fosse" if a.may_fish(Tuning.PERMIT_ZONE, sim.current_day()) else ""]
+	if fishing_lbl.text != t:
+		var at: float = fishing_lbl.get_v_scroll_bar().value
+		fishing_lbl.text = t
+		fishing_lbl.get_v_scroll_bar().set_deferred("value", at)
 
 
 func _refresh_slow() -> void:
@@ -1368,27 +1559,31 @@ func _refresh_slow() -> void:
 		return
 	var t := ""
 	var gs: String = sim.tracker.global_status
-	var gcol := "#5cc98a" if gs == "Norme établie" else ("#e3b23c" if gs.begins_with("Convergence") or gs.contains("contest") or gs.contains("peu") else "#dbe4ea")
+	var gcol := "#66cf95" if gs == "Norme établie" else ("#eab548" if gs.begins_with("Convergence") or gs.contains("contest") or gs.contains("peu") else "#eaf0f3")
 	t += "[color=%s][b]%s[/b][/color]\n" % [gcol, gs]
 	if sim.params["communication"] == "aucune":
-		t += "[color=#93a4af]Sans conseil, aucune règle ne peut être votée ; seule une convergence spontanée des prises peut apparaître.[/color]\n"
+		t += "[color=#9fb0ba]Sans conseil, aucune règle ne peut être votée ; seule une convergence spontanée des prises peut apparaître.[/color]\n"
 	else:
 		for key in sim.members_by_group():
 			var rs: Dictionary = sim._rule_state(key)
-			t += "[color=#93a4af]%s : %s[/color]\n" % [key, sim.tracker.evidence(key, float(rs["rule"]))]
+			t += "[color=#9fb0ba]%s : %s[/color]\n" % [key, sim.tracker.evidence(key, float(rs["rule"]))]
 			if float(rs["motion"]) > 0:
-				t += "[color=#e3b23c]Motion au prochain conseil : %d kg[/color]\n" % int(rs["motion"])
+				t += "[color=#eab548]Motion au prochain conseil : %d kg[/color]\n" % int(rs["motion"])
 	if sim.collapsed:
-		t += "[color=#e05a4f]Le lac est sous le seuil d'effondrement.[/color]\n"
+		t += "[color=#f0705f]Le lac est sous le seuil d'effondrement.[/color]\n"
 	norm_lbl.text = t
 	_render_brains()
 
 
 func _refresh_table() -> void:
-	table.clear()
-	var r := table.create_item()
+	if table.get_root() == null:
+		var r := table.create_item()
+		for f in sim.fishers:
+			table.create_item(r).set_metadata(0, f.id)
 	for f in sim.fishers:
-		var it := table.create_item(r)
+		var it := table.get_root().get_child(f.id)
+		for c in 7:
+			it.clear_custom_color(c)
 		it.set_text(0, f.nom + ("  …" if f.busy else ""))
 		it.set_custom_color(0, Geo.VILLAGE_COLORS[f.village_index].lightened(0.3))
 		var br: String = sim.brain_of(f)
@@ -1483,28 +1678,29 @@ func _refresh_llm_info() -> void:
 	var on: bool = bool(sim.params["use_llm"])
 	lbl_ai.text = ("IA %d/%d%s" % [L.calls_made, L.max_calls, " …" if L.pending > 0 else ""]) if on else ""
 	if L.replaying:
-		lbl_ai.text = "▶ REJEU (sans LLM) · " + lbl_ai.text
+		lbl_ai.text = "▶ Rejeu sans LLM · " + lbl_ai.text
+	lbl_ai.visible = lbl_ai.text != ""
 	lbl_ai.tooltip_text = "Appels aux modèles de langage dans cette partie / maximum (LLM_MAX_CALLS)"
 	var t := ""
 	if L.env_files.is_empty():
-		t += "[color=#e3b23c]Aucun fichier .env trouvé. Il doit se trouver à la racine du projet, à côté de project.godot.[/color]\n"
+		t += "[color=#eab548]Aucun fichier .env trouvé. Il doit se trouver à la racine du projet, à côté de project.godot.[/color]\n"
 	else:
-		t += "[color=#93a4af]Fichier lu : %s[/color]\n" % L.env_files[0]
+		t += "[color=#9fb0ba]Fichier lu : %s[/color]\n" % L.env_files[0]
 	for w in L.warnings:
-		t += "[color=#e3b23c]⚠ %s[/color]\n" % w
+		t += "[color=#eab548]⚠ %s[/color]\n" % w
 	for i in Simulation.HAMLETS.size():
 		var h: String = Simulation.HAMLETS[i]
 		var b: String = str(L.assignment.get(h, LLMClient.HEURISTIC))
 		var state := ""
 		if b == LLMClient.HEURISTIC:
-			state = "[color=#93a4af]règles fixes[/color]"
+			state = "[color=#9fb0ba]règles fixes[/color]"
 		elif L.problem(b) != "":
-			state = "[color=#e05a4f]✘ %s[/color]" % L.problem(b)
+			state = "[color=#f0705f]✘ %s[/color]" % L.problem(b)
 		else:
-			state = "[color=#5cc98a]✔ clé trouvée[/color]"
+			state = "[color=#66cf95]✔ clé trouvée[/color]"
 		t += "[color=#%s]■[/color] [b]%s[/b] → %s  %s\n" % [Geo.VILLAGE_COLORS[i].to_html(false), h, L.model_label(b), state]
 	if not on:
-		t += "[color=#93a4af]Cochez la case ci-dessus puis « Appliquer et réinitialiser » pour faire penser les pêcheurs avec ces modèles.[/color]\n"
+		t += "[color=#9fb0ba]Cochez la case ci-dessus puis « Appliquer et réinitialiser » pour faire penser les pêcheurs avec ces modèles.[/color]\n"
 	else:
 		t += "Appels cette partie : %d / %d%s\n" % [L.calls_made, L.max_calls, (" · %d en attente" % L.pending) if L.pending > 0 else ""]
 		for id in L.used_providers():
@@ -1513,9 +1709,9 @@ func _refresh_llm_info() -> void:
 				continue
 			var lat: float = float(st["latency_ms"]) / maxf(float(st["ok"]), 1.0) / 1000.0
 			t += "   %s : %d réussis, %d échecs, %.1f s en moyenne%s\n" % [L.label(id), int(st["ok"]), int(st["failed"]), lat,
-				("\n      [color=#e05a4f]dernière erreur : %s[/color]" % st["last_error"]) if str(st["last_error"]) != "" else ""]
+				("\n      [color=#f0705f]dernière erreur : %s[/color]" % st["last_error"]) if str(st["last_error"]) != "" else ""]
 		if not bool(sim.params["continuous_time"]):
-			t += "[color=#93a4af]Temps continu décoché : le lac attend les réponses des modèles.[/color]\n"
+			t += "[color=#9fb0ba]Temps continu décoché : le lac attend les réponses des modèles.[/color]\n"
 	if t != _llm_info_cache:
 		_llm_info_cache = t
 		llm_info.text = t
@@ -1540,15 +1736,15 @@ func _on_test_llm() -> void:
 			if L.has_key(id) and id != "ollama":
 				ids.append(id)
 	if ids.is_empty():
-		llm_test_lbl.text = "[color=#e3b23c]Aucun fournisseur à tester : remplissez au moins une clé dans le .env et choisissez-le pour un village (VILLAGE_OSTREL=groq, par exemple).[/color]"
+		llm_test_lbl.text = "[color=#eab548]Aucun fournisseur à tester : remplissez au moins une clé dans le .env et choisissez-le pour un village (VILLAGE_OSTREL=groq, par exemple).[/color]"
 		_testing = false
 		return
 	var lines: Array[String] = []
 	for id in ids:
-		lines.append("[color=#93a4af]Test de %s…[/color]" % L.label(id))
+		lines.append("[color=#9fb0ba]Test de %s…[/color]" % L.label(id))
 		llm_test_lbl.text = "\n".join(lines)
 		var msg: String = await L.test_provider(id)
-		var col := "#5cc98a" if msg.begins_with("✔") else ("#e3b23c" if msg.begins_with("⚠") or msg.begins_with("—") else "#e05a4f")
+		var col := "#66cf95" if msg.begins_with("✔") else ("#eab548" if msg.begins_with("⚠") or msg.begins_with("—") else "#f0705f")
 		lines[-1] = "[color=%s]%s[/color]" % [col, msg]
 		llm_test_lbl.text = "\n".join(lines)
 		sim._log("llm", "Test : " + msg)
@@ -1559,7 +1755,7 @@ func _render_brains() -> void:
 	if brain_lbl == null:
 		return
 	if sim.brain_stats.is_empty() or not bool(sim.params["use_llm"]):
-		brain_lbl.text = "[b]Comparaison des cerveaux[/b]\n[color=#93a4af]Activez les LLM (onglet Paramètres) pour comparer ici le comportement de chaque modèle et des règles fixes, dans la partie en cours.[/color]"
+		brain_lbl.text = "[b]Comparaison des cerveaux[/b]\n[color=#9fb0ba]Activez les LLM (panneau Réglages) pour comparer ici le comportement de chaque modèle et des règles fixes, dans la partie en cours.[/color]"
 		return
 	var t := "[b]Comparaison des cerveaux (partie en cours)[/b]\n"
 	t += "[table=7][cell][b]Cerveau[/b][/cell][cell][b]Par IA[/b][/cell][cell][b]Prise moy.[/b][/cell][cell][b]Caché[/b][/cell][cell][b]Dépasse[/b][/cell][cell][b]Vote pour[/b][/cell][cell][b]Décalage[/b][/cell]"
@@ -1581,5 +1777,5 @@ func _render_brains() -> void:
 			("%d %%" % int(100.0 * int(bs["votes_pour"]) / int(bs["votes"]))) if int(bs["votes"]) > 0 else "—",
 			(("%.1f h · %.1f %%" % [24.0 * float(bs.get("retard_j", 0.0)) / dec, 100.0 * float(bs.get("derive", 0.0)) / dec]) if dec > 0 else "—")
 				+ ((" · %d trop tard" % int(bs.get("trop_tard", 0))) if int(bs.get("trop_tard", 0)) > 0 else "")]
-	t += "[/table]\n[color=#93a4af]Par IA : part des décisions réellement prises par le modèle (le reste : règles de secours après une erreur). Caché : part des prises non déclarées. Dépasse : sorties au-dessus de la règle votée. Vote pour : soutien à la règle ou à la motion au conseil. Décalage : temps simulé moyen entre la décision et la prise, et de combien le stock avait changé entre-temps (une décision prise sur un lac qui n'existe plus). « Trop tard » : réponses arrivées après 10 h 48, le pêcheur est resté à quai.[/color]"
+	t += "[/table]\n[color=#9fb0ba]Par IA : part des décisions réellement prises par le modèle (le reste : règles de secours après une erreur). Caché : part des prises non déclarées. Dépasse : sorties au-dessus de la règle votée. Vote pour : soutien à la règle ou à la motion au conseil. Décalage : temps simulé moyen entre la décision et la prise, et de combien le stock avait changé entre-temps (une décision prise sur un lac qui n'existe plus). « Trop tard » : réponses arrivées après 10 h 48, le pêcheur est resté à quai.[/color]"
 	brain_lbl.text = t
