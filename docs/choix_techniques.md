@@ -31,6 +31,8 @@ Chaque choix est présenté avec les options envisagées, la décision retenue e
 | Ollama (local) | aucun quota, mais dépend du matériel (§ 5) | utilisé pour un village |
 
 - **Budget :** une journée coûte 2 appels par pêcheur (décision + conseil). Avec 4 pêcheurs (1 par village), 3 villages sur Groq consomment 6 appels par jour : 100 requêtes ≈ 16 jours simulés par modèle Groq.
+- **Quota épuisé :** la partie attend son retour au lieu de passer aux règles fixes, sinon le même run mélangerait deux cerveaux. Le reste est lu dans l'en-tête `x-ratelimit-remaining-requests` et gardé entre les parties. Un run interrompu se reprend en rejouant les réponses enregistrées, puis en direct.
+- **Un modèle par village** (`groq:modèle`) : trois quotas au lieu d'un, mais les villages ne pensent alors plus avec la même IA. Pour comparer les villages entre eux, garder le même modèle partout.
 
 ## 4. Adresse d'Ollama : `127.0.0.1` plutôt que `localhost`
 

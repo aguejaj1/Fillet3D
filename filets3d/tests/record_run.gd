@@ -38,6 +38,8 @@ func _initialize() -> void:
 	sim.params["continuous_time"] = false   # synchrone : seul mode exactement rejouable
 	sim.params["write_logs"] = true
 	sim.reset()
+	sim.llm.quota_paused.connect(func(id: String): print("⏸ quota de %s épuisé, prochain essai à %s (Ctrl+C pour arrêter, reprise possible dans le jeu)" % [
+		sim.llm.model_label(id), LLMClient.clock_text(sim.llm.quota_back_at(id))]))
 	print("Cerveaux : ", sim.brains_summary())
 	var injected := drought_day <= 0.0
 	var last_day := -1

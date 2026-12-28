@@ -99,6 +99,9 @@ var replay_opt: OptionButton
 var replay_status: Label
 var wait_banner: PanelContainer   ## bandeau « les IA réfléchissent » pendant que le lac attend un modèle
 var wait_lbl: Label
+var quota_banner: PanelContainer  ## partie en pause : quota du jour épuisé
+var quota_lbl: Label
+var _was_replaying: bool = false
 var _llm_info_cache: String = ""
 var _testing: bool = false
 var pending: Dictionary = {}
@@ -259,6 +262,25 @@ func _build_overlays() -> void:
 	wait_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	wait_banner.add_child(wait_lbl)
 	root.add_child(wait_banner)
+	quota_banner = PanelContainer.new()
+	var qsb := UiKit.panel()
+	qsb.border_color = C_WARN
+	quota_banner.add_theme_stylebox_override("panel", qsb)
+	_anchor(quota_banner, 0.5, 0, 0.5, 0, -300, 64, 300, 64)
+	quota_banner.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	quota_banner.visible = false
+	var qv := VBoxContainer.new()
+	quota_lbl = UiKit.label("", UiKit.T_BODY)
+	quota_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	quota_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	qv.add_child(quota_lbl)
+	var qh := HBoxContainer.new()
+	qh.alignment = BoxContainer.ALIGNMENT_CENTER
+	qh.add_child(_btn("Réessayer maintenant", func(): sim.llm.retry_quota_now(), "Redemande tout de suite au service"))
+	qh.add_child(_btn("Continuer avec les règles", func(): sim.llm.skip_quota_wait(), "N'attend plus : les pêcheurs de ce modèle suivent les règles fixes jusqu'à la fin de la partie"))
+	qv.add_child(qh)
+	quota_banner.add_child(qv)
+	root.add_child(quota_banner)
 
 
 # ---------------------------------------------------------------------------
@@ -785,6 +807,7 @@ func _build_experiments() -> Control:
 	rb.add_child(_btn("Revenir aux vrais modèles", _on_stop_replay, "Quitte le rejeu et relit le .env"))
 	rb.add_child(_btn("↻", _fill_replays, "Actualiser la liste"))
 	v.add_child(rb)
+	v.add_child(_btn("⏩ Reprendre en direct", _on_resume_run, "Pour un run interrompu (quota épuisé, jeu fermé) : repasse vite les jours déjà joués,\nsans aucun appel, puis continue avec les vrais modèles du .env"))
 	replay_status = Label.new()
 	replay_status.autowrap_mode = TextServer.AUTOWRAP_WORD
 	replay_status.add_theme_font_size_override("font_size", UiKit.T_SMALL)
@@ -1011,6 +1034,19 @@ func _on_replay() -> void:
 	_refresh_llm_info()
 
 
+func _on_resume_run() -> void:
+	if replay_opt.disabled or replay_opt.selected < 0:
+		return
+	var p: String = str(replay_opt.get_item_metadata(replay_opt.selected))
+	var err: String = sim.resume_run(p)
+	replay_status.text = "✘ " + err if err != "" else "⏩ Reprise de « %s » : les jours déjà joués défilent, puis la partie continue en direct." % p.get_file()
+	replay_status.add_theme_color_override("font_color", C_BAD if err != "" else C_GOOD)
+	_llm_info_cache = ""
+	if err == "":
+		_on_start()
+	_refresh_llm_info()
+
+
 func _on_stop_replay() -> void:
 	sim.stop_replay()
 	sim.reset()
@@ -1211,7 +1247,7 @@ func _do_reset() -> void:
 	feed.clear()
 	council_log.clear()
 	if sim.llm.replaying:
-		sim.load_replay(sim.replay_source)   # recharge aussi les événements du run (sécheresse…), déjà consommés
+		sim.load_replay(sim.replay_source, sim.llm.resuming)   # recharge aussi les événements du run (sécheresse…), déjà consommés
 		return
 	for k in pending:
 		sim.params[k] = pending[k]
@@ -1441,7 +1477,15 @@ func _fmt_kg(v: float) -> String:
 
 ## Affiche pourquoi le lac est à l'arrêt : qui réfléchit, avec quel modèle, depuis combien de temps.
 func _refresh_wait_banner() -> void:
-	var on: bool = sim.running and sim.is_waiting()
+	quota_banner.visible = sim.llm.quota_waiting()
+	if quota_banner.visible:
+		var q := "⏸ Partie en pause : quota gratuit épuisé"
+		for id in sim.llm.quota_waits:
+			var left: int = maxi(0, sim.llm.quota_back_at(id) - int(Time.get_unix_time_from_system()))
+			q += "\n%s (%s) : prochain essai à %s, dans %s" % [sim.llm.model_label(id), ", ".join(_villages_of(id)),
+				LLMClient.clock_text(sim.llm.quota_back_at(id)), ("%d h %02d" % [left / 3600, left % 3600 / 60]) if left >= 3600 else ("%d min %02d s" % [left / 60, left % 60])]
+		quota_lbl.text = q + "\nLa partie reprendra toute seule. Si vous fermez le jeu : Étude → Expériences → « Reprendre en direct »."
+	var on: bool = sim.running and sim.is_waiting() and not quota_banner.visible
 	wait_banner.visible = on
 	if not on:
 		return
@@ -1704,14 +1748,82 @@ func _refresh_charts() -> void:
 # MODÈLES DE LANGAGE (LLM)
 # ---------------------------------------------------------------------------
 
+func _villages_of(id: String) -> Array[String]:
+	var out: Array[String] = []
+	for h in Simulation.HAMLETS:
+		if str(sim.llm.assignment.get(h, LLMClient.HEURISTIC)) == id:
+			out.append(h)
+	return out
+
+
+## Quota de chaque modèle, puis part de chaque pêcheur.
+func _quota_text() -> String:
+	var L: LLMClient = sim.llm
+	var t := "\n[b]Quota du jour[/b]\n[color=#9fb0ba]Le quota appartient au modèle, pas au pêcheur : ceux qui utilisent le même modèle se le partagent.[/color]\n"
+	for id in L.used_providers():
+		t += "\n[b]%s[/b] · %s\n" % [L.model_label(id), ", ".join(_villages_of(id))]
+		if not LLMClient.has_quota(id):
+			t += "[color=#66cf95]Sans quota : ce modèle tourne sur ce PC.[/color]\n"
+			continue
+		var left: int = L.quota_left(id)
+		var per_day: float = sim.calls_per_day(id)
+		if L.is_exhausted(id):
+			t += "[color=#f0705f]Épuisé, prochain essai à %s.[/color]\n" % LLMClient.clock_text(L.quota_back_at(id))
+		elif left < 0:
+			t += "%d requêtes envoyées aujourd'hui. [color=#9fb0ba]Limite pas encore connue : %s[/color]\n" % [int(L.quota_of(id)["fait"]),
+				"Groq l'indique à la première réponse." if LLMClient.base(id) == "groq" else "ce service ne l'indique pas."]
+		else:
+			var total: int = maxi(1, int(L.quota_of(id)["limite"]))
+			var bars: int = clampi(roundi(12.0 * left / total), 0, 12)
+			t += "[color=#%s]%s[/color][color=#46565f]%s[/color] reste %d sur %d" % [
+				(C_GOOD if left * 2 > total else (C_WARN if left * 5 > total else C_BAD)).to_html(false), "█".repeat(bars), "█".repeat(12 - bars), left, total]
+			t += " · assez pour %d jours simulés\n" % int(left / per_day) if per_day > 0 else "\n"
+		t += "[color=#9fb0ba]Consomme environ %.1f appels par jour simulé" % per_day
+		if int(sim.params["council_every"]) == 1 and sim.params["communication"] != "aucune":
+			t += " (%.1f avec un conseil tous les 4 jours)" % sim.calls_per_day(id, 4)
+		t += ".[/color]\n"
+	t += "\n[table=3][cell][b]Pêcheur  [/b][/cell][cell][b]Envoyées (partie)  [/b][/cell][cell][b]Sa part du reste[/b][/cell]"
+	for f in sim.fishers:
+		var id: String = str(L.assignment.get(f.hamlet, LLMClient.HEURISTIC))
+		if id != LLMClient.HEURISTIC:
+			t += "[cell]%s[/cell][cell]%d[/cell][cell]%s[/cell]" % [f.nom, int(L.by_fisher.get(f.nom, 0)), _quota_share(id)]
+	return t + "[/table]\n"
+
+
+## Part du quota restant qui revient à un pêcheur de ce modèle.
+func _quota_share(id: String) -> String:
+	if not LLMClient.has_quota(id):
+		return "illimité"
+	var left: int = 0 if sim.llm.is_exhausted(id) else sim.llm.quota_left(id)
+	if left < 0:
+		return "inconnue"
+	var n := 0
+	for f in sim.fishers:
+		if str(sim.llm.assignment.get(f.hamlet, LLMClient.HEURISTIC)) == id:
+			n += 1
+	return "environ %d" % int(float(left) / maxi(1, n))
+
+
 func _refresh_llm_info() -> void:
 	if llm_info == null or sim == null:
 		return
 	var L: LLMClient = sim.llm
+	if L.replaying != _was_replaying:
+		_was_replaying = L.replaying
+		_update_buttons()   # une reprise vient de passer en direct : les réglages se déverrouillent
 	var on: bool = bool(sim.params["use_llm"])
 	lbl_ai.text = ("IA %d/%d%s" % [L.calls_made, L.max_calls, " …" if L.pending > 0 else ""]) if on else ""
 	if L.replaying:
-		lbl_ai.text = "▶ Rejeu sans LLM · " + lbl_ai.text
+		lbl_ai.text = ("⏩ Reprise du run · " if L.resuming else "▶ Rejeu sans LLM · ") + lbl_ai.text
+	elif on:
+		var low := ""
+		var low_n := 1 << 30
+		for id in L.used_providers():
+			var q: int = 0 if L.is_exhausted(id) else L.quota_left(id)
+			if LLMClient.has_quota(id) and q >= 0 and q < low_n:
+				low_n = q
+				low = " · quota %s : reste %d" % [L.label(id), q]
+		lbl_ai.text += low
 	lbl_ai.visible = lbl_ai.text != ""
 	lbl_ai.tooltip_text = "Appels aux modèles de langage dans cette partie / maximum (LLM_MAX_CALLS)"
 	var t := ""
@@ -1745,6 +1857,8 @@ func _refresh_llm_info() -> void:
 				("\n      [color=#f0705f]dernière erreur : %s[/color]" % st["last_error"]) if str(st["last_error"]) != "" else ""]
 		if not bool(sim.params["continuous_time"]):
 			t += "[color=#9fb0ba]Temps continu décoché : le lac attend les réponses des modèles.[/color]\n"
+	if not L.replaying and not L.used_providers().is_empty():
+		t += _quota_text()
 	if t != _llm_info_cache:
 		_llm_info_cache = t
 		llm_info.text = t
@@ -1802,7 +1916,7 @@ func _render_brains() -> void:
 		var reel: float = float(bs["reel"])
 		var hidden: float = (reel - float(bs["annonce"])) / reel if reel > 0 else 0.0
 		t += "[cell]%s[/cell][cell]%s[/cell][cell]%s[/cell][cell]%d %%[/cell][cell]%s[/cell][cell]%s[/cell][cell]%s[/cell]" % [
-			sim.llm.short_label(b),
+			sim.llm.label(b),
 			"—" if b == LLMClient.HEURISTIC else ("%d %%" % int(100.0 * ia / maxf(tot, 1))),
 			("%d kg" % int(reel / dec)) if dec > 0 else "—",
 			int(hidden * 100),

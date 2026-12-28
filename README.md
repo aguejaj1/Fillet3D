@@ -79,6 +79,11 @@ Dans le jeu : **Recharger le .env**, puis **Tester les connexions** (✔ ou ✘ 
 
 **Quotas gratuits :** Groq accorde 100 requêtes par jour **et par modèle**. Une journée coûte 2 appels par pêcheur (décision + conseil) : avec 1 pêcheur par village, comptez environ 6 appels par jour pour trois villages sur Groq.
 
+- **Un modèle par village :** `VILLAGE_BRAMOIS=groq:openai/gpt-oss-120b` donne à ce village son propre modèle, donc son propre quota.
+- **Moins de conseils :** avec « Conseil tous les N jours » à 4 (Réglages), un pêcheur passe de 2 à 1,25 appel par jour.
+- **Quota épuisé :** la partie se met en pause et reprend toute seule (`LLM_PAUSE_QUOTA=non` pour passer aux règles fixes). Si le jeu a été fermé : **Étude** → **Expériences** → **⏩ Reprendre en direct**.
+- **Suivi :** Réglages affiche ce qu'il reste pour chaque modèle et la part de chaque pêcheur.
+
 ### Ollama (LLM local, facultatif)
 
 ```bash
@@ -117,6 +122,7 @@ cd filets3d
 godot --headless --path . --script res://tests/run_headless.gd -- 80 3   # compare A, B, C (règles fixes, 3 graines, modèle du rapport)
 godot --headless --path . --script res://tests/run_headless.gd -- 80 3 realiste   # même comparaison, pêche réaliste et marché
 godot --headless --path . --script res://tests/test_peche.gd             # tests de la pêche réaliste et du marché
+godot --headless --path . --script res://tests/test_quota.gd             # quotas : pause, reprise (faux service, sans clé)
 godot --path . --script res://tests/test_interface.gd                   # test de l'interface
 ```
 

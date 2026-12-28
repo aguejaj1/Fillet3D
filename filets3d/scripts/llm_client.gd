@@ -8,9 +8,11 @@ extends Node
 ## Tous les fournisseurs utilisent le format « chat completions » d'OpenAI.
 
 signal status_changed
+signal quota_paused(id: String)    ## quota du jour épuisé : la partie attend son retour
+signal quota_resumed(id: String)
 
 const HEURISTIC := "heuristique"
-const ENV_PATHS: Array[String] = ["res://.env", "user://.env"]
+static var env_paths: Array[String] = ["res://.env", "user://.env"]   ## remplacé par les tests
 const ORDER: Array[String] = ["groq", "gemini", "openrouter", "mistral", "ollama"]
 const PRESETS := {
 	"groq": {"nom": "Groq", "endpoint": "https://api.groq.com/openai/v1/chat/completions",
@@ -23,6 +25,10 @@ const PRESETS := {
 		"model": "mistral-small-latest", "rpm": 6, "max_tokens": 400, "cle": true, "extra": {}},
 	"ollama": {"nom": "Ollama", "endpoint": "http://127.0.0.1:11434/v1/chat/completions",
 		"model": "llama3.2:3b", "rpm": 0, "max_tokens": 300, "cle": false, "extra": {"keep_alive": "30m"}, "timeout": 240},
+}
+## Réglages mesurés pour les modèles choisis avec « fournisseur:modèle » (docs/choix_techniques.md).
+const MODEL_HINTS := {
+	"qwen/qwen3.8-27b": {"max_tokens": 250, "rpm": 4, "extra": {"reasoning_effort": "none"}},
 }
 const VILLAGES: Array[String] = ["Ostrel", "Bramois", "Tilque", "Hennad"]
 
@@ -37,6 +43,17 @@ var calls_made: int = 0
 var calls_failed: int = 0
 var pending: int = 0
 var last_error: String = ""
+
+## QUOTAS
+## Le quota appartient à la clé et au modèle, pas au pêcheur ni à la partie : il est gardé dans un fichier,
+## pour ne pas être oublié à chaque nouvelle partie.
+static var quota_path: String = "user://quota_llm.json"
+var quotas: Dictionary = {}         ## fournisseur|modèle|clé -> {jour, fait, limite, reste, plein, bloque}
+var pause_on_quota: bool = true     ## LLM_PAUSE_QUOTA : attendre le retour du quota au lieu de passer aux règles
+var quota_waits: Dictionary = {}    ## fournisseurs dont on attend le retour du quota
+var quota_skipped: Dictionary = {}  ## fournisseurs que le joueur a choisi de ne pas attendre (cette partie)
+var by_fisher: Dictionary = {}      ## pêcheur -> requêtes envoyées dans cette partie
+var _epoch: int = 0                 ## change à chaque partie : une réponse en retard n'y est pas rangée
 var _busy: Dictionary = {}
 var _last_call: Dictionary = {}
 
@@ -47,11 +64,14 @@ var _last_call: Dictionary = {}
 var recording: Dictionary = {}   ## empreinte -> {res, brut, modele, latence_ms, erreur} (run en cours)
 var replay: Dictionary = {}      ## réponses chargées depuis un run enregistré
 var replaying: bool = false
+var resuming: bool = false       ## reprise : on ressert les réponses enregistrées, puis on continue en direct
+var _resume_from: int = 0        ## dernière étape enregistrée (voir _step)
 var replay_misses: int = 0       ## prompts absents de l'enregistrement (devrait rester à 0)
 var replay_pace: float = 1.5     ## rejeu : secondes réelles entre deux paroles au conseil (lisibilité)
 
 
 func _init() -> void:
+	_load_quotas()
 	load_config()
 
 
@@ -98,22 +118,22 @@ func load_config() -> void:
 			_busy[id] = 0
 			_last_call[id] = -100000
 	for id in stats:
-		stats[id]["exhausted"] = false
 		stats[id]["streak"] = 0
 		stats[id]["paused_until"] = 0
 	for v in VILLAGES:
 		assignment[v] = HEURISTIC
 	max_calls = 600
 	temperature = 0.7
+	quota_skipped.clear()
 
 	var env: Dictionary = {}
-	for path in ENV_PATHS:
+	for path in env_paths:
 		if FileAccess.file_exists(path):
 			env.merge(parse_env(FileAccess.get_file_as_string(path)), true)
 			env_files.append(ProjectSettings.globalize_path(path))
 
 	for id in ORDER:
-		var up: String = id.to_upper()
+		var up: String = base(id).to_upper()
 		var key: String = _val(env, up + "_API_KEY")
 		if key == "" and id == "gemini":
 			key = _val(env, "GOOGLE_API_KEY")
@@ -157,7 +177,8 @@ func load_config() -> void:
 			if id == "":
 				warnings.append("VILLAGE_%s=%s n'est pas reconnu : valeurs possibles groq, gemini, openrouter, mistral, ollama, heuristique." % [v.to_upper(), raw])
 			else:
-				assignment[v] = id
+				assignment[v] = _ensure_variant(id)
+	pause_on_quota = not (_val(env, "LLM_PAUSE_QUOTA").to_lower() in ["non", "no", "0", "false", "off"])
 	var mc: String = _val(env, "LLM_MAX_CALLS")
 	if mc.is_valid_int():
 		max_calls = maxi(0, mc.to_int())
@@ -199,8 +220,14 @@ static func parse_env(text: String) -> Dictionary:
 	return out
 
 
+## Accepte aussi « fournisseur:modèle » (groq:openai/gpt-oss-120b) : chaque modèle Groq a son propre quota.
 static func normalize_brain(raw: String) -> String:
 	var s: String = raw.strip_edges().to_lower()
+	var sep: int = raw.find(":")
+	if sep > 0:
+		var b: String = normalize_brain(raw.left(sep))
+		var m: String = raw.substr(sep + 1).strip_edges()
+		return "%s:%s" % [b, m] if b != "" and b != HEURISTIC and m != "" else ""
 	if s in ["heuristique", "heuristic", "regles", "règles", "aucun", "aucune", "non", "sans", "none", "rules"]:
 		return HEURISTIC
 	if s in ["google", "gemini", "ai studio", "aistudio"]:
@@ -215,35 +242,60 @@ static func normalize_brain(raw: String) -> String:
 # ---------------------------------------------------------------------------
 
 func _blank_stats() -> Dictionary:
-	return {"calls": 0, "ok": 0, "failed": 0, "latency_ms": 0, "last_error": "", "exhausted": false, "streak": 0, "paused_until": 0}
+	return {"calls": 0, "ok": 0, "failed": 0, "latency_ms": 0, "last_error": "", "streak": 0, "paused_until": 0}
 
 
 ## Modèles en train de répondre, avec le temps écoulé : « Ollama · 8 s, Groq · 1 s » ("" si aucun).
 func thinking_text() -> String:
 	var parts: Array[String] = []
 	var now: int = Time.get_ticks_msec()
-	for id in ORDER:
-		if int(_busy.get(id, 0)) > 0:
+	for id in providers:
+		if int(_busy.get(id, 0)) > 0 and not quota_waits.has(id):
 			parts.append("%s · %d s" % [label(id), (now - int(_last_call.get(id, now))) / 1000])
 	return ", ".join(parts)
 
 
+## Fournisseur d'un cerveau : « groq:openai/gpt-oss-120b » -> « groq ».
+static func base(id: String) -> String:
+	return id.get_slice(":", 0)
+
+
+## Crée au besoin les réglages d'un cerveau « fournisseur:modèle » ; renvoie l'identifiant à utiliser.
+func _ensure_variant(id: String) -> String:
+	if providers.has(id) or id == HEURISTIC or not providers.has(base(id)):
+		return id
+	var model: String = id.substr(id.find(":") + 1)
+	if model == str(providers[base(id)]["model"]):
+		return base(id)   # même modèle, donc même quota et même file d'attente
+	var p: Dictionary = (providers[base(id)] as Dictionary).duplicate(true)
+	p["model"] = model
+	p.merge((MODEL_HINTS.get(model, {}) as Dictionary).duplicate(true), true)
+	providers[id] = p
+	if not stats.has(id):
+		stats[id] = _blank_stats()
+	if not _busy.has(id):
+		_busy[id] = 0
+		_last_call[id] = -100000
+	return id
+
+
 func label(id: String) -> String:
-	if id == HEURISTIC or not PRESETS.has(id):
+	if id == HEURISTIC or not PRESETS.has(base(id)):
 		return "Règles (sans IA)"
-	return str(PRESETS[id]["nom"])
+	var nom: String = str(PRESETS[base(id)]["nom"])
+	return nom if id == base(id) else "%s (%s)" % [nom, id.substr(id.find(":") + 1).get_file()]
 
 
 func short_label(id: String) -> String:
-	if id == HEURISTIC or not PRESETS.has(id):
+	if id == HEURISTIC or not PRESETS.has(base(id)):
 		return "Règles"
-	return str(PRESETS[id]["nom"]).substr(0, 7)
+	return str(PRESETS[base(id)]["nom"]).substr(0, 7)
 
 
 func model_label(id: String) -> String:
 	if id == HEURISTIC or not providers.has(id):
 		return "Règles (sans IA)"
-	return "%s · %s" % [label(id), str(providers[id]["model"])]
+	return "%s · %s" % [str(PRESETS[base(id)]["nom"]), str(providers[id]["model"])]
 
 
 func has_key(id: String) -> bool:
@@ -255,7 +307,7 @@ func is_paused(id: String) -> bool:
 
 
 func is_ready(id: String) -> bool:
-	return providers.has(id) and has_key(id) and str(providers[id]["endpoint"]) != "" and not bool(stats[id]["exhausted"]) and not is_paused(id)
+	return providers.has(id) and has_key(id) and str(providers[id]["endpoint"]) != "" and not is_exhausted(id) and not is_paused(id)
 
 
 ## Pourquoi ce fournisseur ne peut pas être utilisé ("" s'il est prêt).
@@ -265,9 +317,9 @@ func problem(id: String) -> String:
 	if replaying:
 		return ""   # rejeu : aucune clé ni aucun quota nécessaire
 	if not has_key(id):
-		return "pas de clé : remplissez %s_API_KEY dans le fichier .env" % id.to_upper()
-	if bool(stats[id]["exhausted"]):
-		return "quota gratuit épuisé pour aujourd'hui"
+		return "pas de clé : remplissez %s_API_KEY dans le fichier .env" % base(id).to_upper()
+	if is_exhausted(id):
+		return "quota gratuit épuisé (retour prévu à %s)" % clock_text(quota_back_at(id))
 	if is_paused(id):
 		return "en pause après 3 échecs de suite (reprise dans %d s)" % int((int(stats[id]["paused_until"]) - Time.get_ticks_msec()) / 1000)
 	return ""
@@ -292,13 +344,20 @@ static func prompt_key(system_prompt: String, user_prompt: String) -> String:
 
 ## Passe en mode rejeu : `responses` vient de reponses_llm.json, `brains` (village -> fournisseur)
 ## et `models` (fournisseur -> nom du modèle) de parametres.json.
-func start_replay(responses: Dictionary, brains: Dictionary, models: Dictionary) -> void:
+## `resume` : une fois les réponses enregistrées épuisées, la partie continue avec les vrais modèles.
+func start_replay(responses: Dictionary, brains: Dictionary, models: Dictionary, resume: bool = false) -> void:
 	replay = responses
 	replaying = true
+	resuming = resume
+	_resume_from = 0
+	for k in responses:
+		_resume_from = maxi(_resume_from, _step(str(k)))
 	replay_misses = 0
 	for v in brains:
 		assignment[v] = str(brains[v])
 	for id in models:
+		if str(id) != base(str(id)):
+			_ensure_variant(str(id))
 		if providers.has(id):
 			providers[id]["model"] = str(models[id])
 	status_changed.emit()
@@ -307,9 +366,20 @@ func start_replay(responses: Dictionary, brains: Dictionary, models: Dictionary)
 func stop_replay() -> void:
 	replay = {}
 	replaying = false
+	resuming = false
+
+
+## Rang d'une clé « jour|type|pêcheur » dans la partie : la décision du matin, puis le conseil du soir.
+static func _step(key: String) -> int:
+	return int(key.get_slice("|", 0)) * 2 + (1 if key.contains("|conseil|") else 0)
 
 
 func reset_counters() -> void:
+	_epoch += 1
+	quota_skipped.clear()
+	by_fisher.clear()
+	if not replaying:
+		stop_replay()   # une reprise passée en direct ne ressert plus rien à la partie suivante
 	calls_made = 0
 	calls_failed = 0
 	recording = {}
@@ -325,6 +395,146 @@ func describe() -> String:
 	for v in VILLAGES:
 		parts.append("%s %s" % [v, short_label(assignment.get(v, HEURISTIC))])
 	return "%s · %d/%d appels%s" % [" · ".join(parts), calls_made, max_calls, (" · %d en attente" % pending) if pending > 0 else ""]
+
+
+# ---------------------------------------------------------------------------
+# QUOTAS
+# ---------------------------------------------------------------------------
+
+func _load_quotas() -> void:
+	if FileAccess.file_exists(quota_path):
+		var q: Variant = JSON.parse_string(FileAccess.get_file_as_string(quota_path))
+		if q is Dictionary:
+			quotas = q
+
+
+func _save_quotas() -> void:
+	var fh := FileAccess.open(quota_path, FileAccess.WRITE)
+	if fh:
+		fh.store_string(JSON.stringify(quotas, "  "))
+		fh.close()
+
+
+## Compteur du modèle utilisé par `id`. L'empreinte de la clé suffit à distinguer deux comptes.
+func quota_of(id: String) -> Dictionary:
+	if not providers.has(id):
+		return {}
+	var p: Dictionary = providers[id]
+	var k: String = "%s|%s|%s" % [base(id), p["model"], str(p["api_key"]).sha256_text().left(8)]
+	if not quotas.has(k):
+		quotas[k] = {"jour": "", "fait": 0, "limite": -1, "reste": -1, "plein": 0, "bloque": 0}
+	var q: Dictionary = quotas[k]
+	var today: String = Time.get_date_string_from_system()
+	if str(q["jour"]) != today:
+		q["jour"] = today
+		q["fait"] = 0
+	return q
+
+
+static func has_quota(id: String) -> bool:
+	return id != HEURISTIC and base(id) != "ollama"   # Ollama tourne sur ce PC
+
+
+func is_exhausted(id: String) -> bool:
+	return has_quota(id) and Time.get_unix_time_from_system() < float(quota_of(id).get("bloque", 0))
+
+
+func quota_back_at(id: String) -> int:
+	return int(quota_of(id).get("bloque", 0))
+
+
+## Requêtes encore permises aujourd'hui, d'après la dernière réponse du service (-1 = il ne le dit pas).
+func quota_left(id: String) -> int:
+	var q := quota_of(id)
+	if q.is_empty() or int(q["limite"]) < 0:
+		return -1
+	if Time.get_unix_time_from_system() >= float(q["plein"]):
+		return int(q["limite"])
+	return int(q["reste"])
+
+
+## La partie doit-elle attendre le retour de ce quota ?
+func will_wait(id: String) -> bool:
+	return pause_on_quota and not quota_skipped.has(id) and is_exhausted(id)
+
+
+func quota_waiting() -> bool:
+	return not quota_waits.is_empty()
+
+
+## Bouton « Continuer avec les règles » : on n'attend plus ces quotas dans cette partie.
+func skip_quota_wait() -> void:
+	for id in quota_waits:
+		quota_skipped[id] = true
+
+
+## Bouton « Réessayer maintenant ».
+func retry_quota_now() -> void:
+	for id in quota_waits:
+		quota_of(id)["bloque"] = 0
+
+
+static func clock_text(unix: int) -> String:
+	var bias: int = int(Time.get_time_zone_from_system()["bias"]) * 60
+	var d := Time.get_datetime_dict_from_unix_time(unix + bias)
+	return "%02d:%02d" % [d["hour"], d["minute"]]
+
+
+## Le service refuse jusqu'à demain ou jusqu'à `wait` secondes (0 = il ne donne pas de délai).
+func _block_quota(id: String, wait: float) -> void:
+	var now: int = int(Time.get_unix_time_from_system())
+	var until: int = now + int(ceilf(wait)) + 1
+	if wait <= 0.0:
+		until = now + 3600   # délai inconnu : nouvel essai dans une heure
+		if base(id) == "gemini":
+			# Remise à zéro à minuit, heure du Pacifique (8 h UTC en hiver, 7 h en été : on vise 8 h).
+			until = (now - 8 * 3600) / 86400 * 86400 + 86400 + 8 * 3600
+	var q := quota_of(id)
+	q["bloque"] = until
+	if int(q["limite"]) >= 0:
+		q["reste"] = 0
+		q["plein"] = maxi(int(q["plein"]), until)
+	_save_quotas()
+
+
+## Attend le retour du quota. Faux si le joueur préfère les règles ou si la partie a changé.
+func _wait_quota(id: String, epoch: int) -> bool:
+	if will_wait(id) and epoch == _epoch:
+		quota_waits[id] = true
+		quota_paused.emit(id)
+		status_changed.emit()
+		while will_wait(id) and epoch == _epoch:
+			await get_tree().create_timer(0.25).timeout
+		quota_waits.erase(id)
+		if epoch == _epoch and not is_exhausted(id):
+			quota_resumed.emit(id)
+		status_changed.emit()
+	return epoch == _epoch and not is_exhausted(id)
+
+
+## En-têtes x-ratelimit-*-requests : requêtes par JOUR chez Groq (les *-tokens sont par minute).
+func _note_quota(id: String, headers: Dictionary) -> void:
+	if not has_quota(id):
+		return
+	var q := quota_of(id)
+	q["fait"] = int(q["fait"]) + 1
+	var lim: String = headers.get("x-ratelimit-limit-requests", "")
+	var left: String = headers.get("x-ratelimit-remaining-requests", "")
+	if base(id) == "groq" and lim.is_valid_int() and left.is_valid_int():
+		q["limite"] = lim.to_int()
+		q["reste"] = left.to_int()
+		q["plein"] = int(Time.get_unix_time_from_system() + duration_s(headers.get("x-ratelimit-reset-requests", "")))
+	_save_quotas()
+
+
+## « 2h3m59.56s », « 7.66s », « 250ms » -> secondes.
+static func duration_s(t: String) -> float:
+	var re := RegEx.new()
+	re.compile("([0-9]+(?:\\.[0-9]+)?)(ms|d|h|m|s)")
+	var out := 0.0
+	for m in re.search_all(t.to_lower()):
+		out += m.get_string(1).to_float() * float({"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}[m.get_string(2)])
+	return out
 
 
 # ---------------------------------------------------------------------------
@@ -346,14 +556,20 @@ func ask(id: String, system_prompt: String, user_prompt: String, meta: Dictionar
 		return {}
 	var key: String = replay_key if replay_key != "" else prompt_key(system_prompt, user_prompt)
 	var st: Dictionary = stats[id]
-	if replaying:
+	var epoch: int = _epoch
+	if replaying and resuming and not replay.has(key) and _step(key) >= _resume_from:
+		replaying = false   # fin des réponses enregistrées : la partie continue en direct
+		status_changed.emit()
+	if replaying or (resuming and replay.has(key)):
 		# Rejeu : on ressert la réponse enregistrée, sans aucun appel réseau. Au conseil, une courte
 		# pause entre deux paroles laisse le temps de lire les bulles (0 = aussi vite que possible).
-		if replay_pace > 0.0 and key.contains("|conseil|"):
+		if replay_pace > 0.0 and not resuming and key.contains("|conseil|"):
 			pending += 1
 			await get_tree().create_timer(replay_pace).timeout
 			pending -= 1
 		var rec: Dictionary = replay.get(key, {})
+		if resuming and not rec.is_empty():
+			recording[key] = rec   # le nouveau run contient tout, depuis le premier jour
 		calls_made += 1
 		st["calls"] = int(st["calls"]) + 1
 		if rec.is_empty():
@@ -381,13 +597,27 @@ func ask(id: String, system_prompt: String, user_prompt: String, meta: Dictionar
 	while int(_busy[id]) > 0 or Time.get_ticks_msec() - int(_last_call[id]) < gap:
 		await get_tree().create_timer(0.1).timeout
 	var out: Dictionary = {}
-	if budget_left() > 0 and not bool(st["exhausted"]):
+	if epoch == _epoch and budget_left() > 0 and (not is_exhausted(id) or will_wait(id)):
 		_busy[id] = int(_busy[id]) + 1
 		calls_made += 1
 		st["calls"] = int(st["calls"]) + 1
 		var t0: int = Time.get_ticks_msec()
 		var retries_429 := 0
+		var daily_msg := ""
 		while true:
+			if is_exhausted(id):
+				if not await _wait_quota(id, epoch):
+					if epoch == _epoch:
+						_fail(id, "quota gratuit du jour épuisé" + daily_msg)
+					break
+				if not providers.has(id):   # .env relu pendant l'attente
+					_fail(id, "ce modèle n'est plus dans le .env")
+					break
+				p = providers[id]
+				retries_429 = 0
+			if key.count("|") == 2:
+				var who: String = key.get_slice("|", 2)
+				by_fisher[who] = int(by_fisher.get(who, 0)) + 1
 			_last_call[id] = Time.get_ticks_msec()
 			var r: Dictionary = await _request(id, system_prompt, user_prompt)
 			var code: int = int(r["code"])
@@ -403,14 +633,14 @@ func ask(id: String, system_prompt: String, user_prompt: String, meta: Dictionar
 				var wait: float = maxf(float(r["retry_after"]), retry_hint(b429))
 				# Quota du jour : seulement si le service ne propose pas de réessayer dans la minute.
 				if _is_daily_limit(b429) and (wait <= 0.0 or wait > 60.0):
-					st["exhausted"] = true
-					_fail(id, "quota gratuit du jour épuisé. Réponse du service : " + api_error(b429))
-					break
+					_block_quota(id, wait)
+					daily_msg = ". Réponse du service : " + api_error(b429)
+					continue
 				retries_429 += 1
 				if retries_429 <= 2:
 					await get_tree().create_timer(clampf(wait if wait > 0 else 8.0, 1.0, 60.0)).timeout
 					continue
-				_fail(id, "trop de requêtes (429) : baissez %s_RPM dans le .env. Réponse du service : %s" % [id.to_upper(), api_error(str(r["body"]))])
+				_fail(id, "trop de requêtes (429) : baissez %s_RPM dans le .env. Réponse du service : %s" % [base(id).to_upper(), api_error(str(r["body"]))])
 				break
 			if not bool(r["net_ok"]):
 				_fail(id, str(r["error"]))
@@ -437,10 +667,11 @@ func ask(id: String, system_prompt: String, user_prompt: String, meta: Dictionar
 		if out.is_empty():
 			meta["erreur"] = str(st["last_error"])
 	else:
-		meta["erreur"] = "quota du jour épuisé" if bool(st["exhausted"]) else "budget de la partie épuisé (LLM_MAX_CALLS)"
+		meta["erreur"] = "quota du jour épuisé" if is_exhausted(id) else "budget de la partie épuisé (LLM_MAX_CALLS)"
 	# Enregistrement pour le rejeu (les échecs aussi : le rejeu doit retomber sur les mêmes règles de secours).
-	recording[key] = {"res": out.duplicate(true), "brut": str(meta["brut"]), "modele": str(meta["modele"]),
-		"latence_ms": int(meta["latence_ms"]), "erreur": str(meta["erreur"])}
+	if epoch == _epoch:
+		recording[key] = {"res": out.duplicate(true), "brut": str(meta["brut"]), "modele": str(meta["modele"]),
+			"latence_ms": int(meta["latence_ms"]), "erreur": str(meta["erreur"])}
 	pending -= 1
 	status_changed.emit()
 	return out
@@ -449,7 +680,7 @@ func ask(id: String, system_prompt: String, user_prompt: String, meta: Dictionar
 func _fail(id: String, msg: String) -> void:
 	stats[id]["failed"] = int(stats[id]["failed"]) + 1
 	stats[id]["streak"] = int(stats[id].get("streak", 0)) + 1
-	if int(stats[id]["streak"]) >= 3 and not bool(stats[id]["exhausted"]):
+	if int(stats[id]["streak"]) >= 3 and not is_exhausted(id):
 		# Trois échecs de suite : on laisse ce modèle de côté 2 minutes pour ne pas bloquer la simulation.
 		stats[id]["paused_until"] = Time.get_ticks_msec() + 120000
 		stats[id]["streak"] = 0
@@ -467,7 +698,7 @@ func _request(id: String, system_prompt: String, user_prompt: String) -> Diction
 	var headers := PackedStringArray(["Content-Type: application/json"])
 	if str(p["api_key"]) != "":
 		headers.append("Authorization: Bearer " + str(p["api_key"]))
-	if id == "openrouter":
+	if base(id) == "openrouter":
 		headers.append("X-Title: FILETS")
 	var body := {
 		"model": p["model"],
@@ -489,12 +720,12 @@ func _request(id: String, system_prompt: String, user_prompt: String) -> Diction
 		return {"net_ok": false, "code": 0, "body": "", "retry_after": 0.0, "error": "requête impossible (adresse incorrecte ?)"}
 	var res: Array = await http.request_completed
 	http.queue_free()
-	var retry := 0.0
+	var got: Dictionary = {}
 	for h in (res[2] as PackedStringArray):
-		if h.to_lower().begins_with("retry-after:"):
-			var v: String = h.split(":", true, 1)[1].strip_edges()
-			if v.is_valid_float():
-				retry = v.to_float()
+		got[h.get_slice(":", 0).strip_edges().to_lower()] = h.substr(h.find(":") + 1).strip_edges()
+	var retry: float = str(got.get("retry-after", "")).to_float()
+	if int(res[0]) == HTTPRequest.RESULT_SUCCESS:
+		_note_quota(id, got)
 	return {
 		"net_ok": int(res[0]) == HTTPRequest.RESULT_SUCCESS,
 		"code": int(res[1]),
@@ -509,12 +740,12 @@ func _net_message(id: String, result: int) -> String:
 		HTTPRequest.RESULT_SUCCESS:
 			return ""
 		HTTPRequest.RESULT_CANT_CONNECT, HTTPRequest.RESULT_CANT_RESOLVE, HTTPRequest.RESULT_CONNECTION_ERROR:
-			if id == "ollama":
+			if base(id) == "ollama":
 				return "Ollama ne répond pas : lancez Ollama sur ce PC"
 			return "service injoignable : vérifiez votre connexion internet"
 		HTTPRequest.RESULT_TIMEOUT:
 			var lim: int = int(providers[id].get("timeout", 60)) if providers.has(id) else 60
-			if id == "ollama":
+			if base(id) == "ollama":
 				return "pas de réponse en %d s : le modèle local est trop lent sur ce PC (augmentez OLLAMA_TIMEOUT ou prenez un modèle plus petit)" % lim
 			return "pas de réponse dans le délai (%d s)" % lim
 		HTTPRequest.RESULT_TLS_HANDSHAKE_ERROR:
@@ -526,7 +757,7 @@ func _net_message(id: String, result: int) -> String:
 ## Message clair pour une erreur HTTP.
 func http_message(id: String, code: int, body: String) -> String:
 	var detail := api_error(body)
-	var up := id.to_upper()
+	var up := base(id).to_upper()
 	match code:
 		401, 403:
 			return "clé refusée (%d) : vérifiez %s_API_KEY dans le .env. Réponse du service : %s" % [code, up, detail]
@@ -638,9 +869,9 @@ func unreadable_message(id: String, body: String) -> String:
 		finish = str(j.data["choices"][0].get("finish_reason", ""))
 	var txt := _content(body).strip_edges()
 	if finish == "length":
-		return "réponse coupée avant la fin : le modèle a manqué de place (augmentez %s_MAX_TOKENS dans le .env, par exemple 4000)" % id.to_upper()
+		return "réponse coupée avant la fin : le modèle a manqué de place (augmentez %s_MAX_TOKENS dans le .env, par exemple 4000)" % base(id).to_upper()
 	if txt == "":
-		return "réponse vide (raison d'arrêt : %s). Essayez %s_REASONING=low ou un autre modèle" % [finish if finish != "" else "inconnue", id.to_upper()]
+		return "réponse vide (raison d'arrêt : %s). Essayez %s_REASONING=low ou un autre modèle" % [finish if finish != "" else "inconnue", base(id).to_upper()]
 	return "réponse sans JSON lisible. Début de la réponse : « %s »" % txt.substr(0, 120).replace("\n", " ")
 
 
@@ -703,7 +934,7 @@ func test_provider(id: String) -> String:
 	if not providers.has(id):
 		return "✘ %s : fournisseur inconnu" % id
 	if not has_key(id):
-		return "— %s : pas de clé (%s_API_KEY vide dans le .env)" % [label(id), id.to_upper()]
+		return "— %s : pas de clé (%s_API_KEY vide dans le .env)" % [label(id), base(id).to_upper()]
 	if not is_inside_tree():
 		return "✘ %s : test impossible" % label(id)
 	var p: Dictionary = providers[id]

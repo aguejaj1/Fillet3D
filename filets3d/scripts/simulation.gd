@@ -93,6 +93,7 @@ var last_council_day: int = -1
 var _plans: Dictionary = {}
 var prepared_day: int = -1
 var council_speaker: String = ""   ## pêcheur qui prend la parole au conseil (affiché pendant l'attente)
+var _resume_stock: Dictionary = {}   ## reprise : jour -> stock du run interrompu, pour vérifier qu'on retombe dessus
 var replay_source: String = ""     ## dossier du run rejoué ("" = run réel)
 var injections: Array = []         ## événements injectés en direct pendant ce run : [{t, type}]
 var _to_inject: Array = []         ## rejeu : événements enregistrés encore à rejouer
@@ -137,6 +138,8 @@ func _init() -> void:
 	llm = LLMClient.new()
 	llm.name = "LLM"
 	add_child(llm)
+	llm.quota_paused.connect(_on_quota_paused)
+	llm.quota_resumed.connect(func(id: String): _log("llm", "▶ %s répond de nouveau : la partie reprend." % llm.model_label(id)))
 	var p := "res://data/lore.json"
 	if FileAccess.file_exists(p):
 		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(p))
@@ -209,6 +212,9 @@ func reset() -> void:
 	_setup_fishing()
 	if llm:
 		llm.reset_counters()
+		if not llm.replaying:
+			replay_source = ""
+			_resume_stock = {}
 	_open_logs()
 	_sample()
 	_log("systeme", "%s · %d pêcheurs · lac à %d kg sur %d · r = %.2f/j · communication %s · prises %s · graine %d" % [
@@ -303,6 +309,8 @@ func day_fraction() -> float:
 
 
 func is_waiting() -> bool:
+	if llm.quota_waiting():
+		return true   # quota du jour épuisé : tout le monde attend, même en temps continu
 	if not bool(params["continuous_time"]):
 		return llm.pending > 0 or council_running
 	# En temps continu, le conseil ne doit pas déborder sur le lendemain : si les modèles parlent
@@ -324,6 +332,8 @@ func _process(delta: float) -> void:
 	if not running or is_waiting():
 		return
 	var dt: float = minf(delta * float(params["speed"]), 0.05)
+	if llm.resuming and llm.replaying:
+		dt = 0.05   # reprise : on repasse vite les jours déjà joués
 	if council_running and bool(params["continuous_time"]):
 		# Ne pas sauter par-dessus 23 h en une image (vitesse élevée) : le conseil doit finir le jour même.
 		dt = minf(dt, maxf(0.0, COUNCIL_HOLD - day_fraction()) + 0.0001)
@@ -757,7 +767,7 @@ func _llm_for(f: Fisher) -> String:
 	var b := brain_of(f)
 	if b == LLMClient.HEURISTIC:
 		return ""
-	var why: String = llm.problem(b)
+	var why: String = "" if llm.will_wait(b) else llm.problem(b)
 	if why == "" and llm.budget_left() <= 0:
 		why = "budget de la partie épuisé (LLM_MAX_CALLS)"
 	if why != "":
@@ -1227,9 +1237,8 @@ func _run_council(day: int) -> void:
 			statements.append({"f": f, "s": s})
 			var voting: bool = float(rs["motion"]) > 0 or float(rs["rule"]) > 0
 			f.last_vote = (1 if s["accepte"] else 0) if voting else -1
-			var line := "%s (%s%s)" % [f.nom, f.hamlet, (", " + llm.label(pid)) if by_ai else ""]
 			var said: String = str(s["parole"]).strip_edges()
-			line += " : « %s »" % said if said != "" else " se tait."
+			var line := " : « %s »" % said if said != "" else " se tait."
 			if said != "":
 				spoke.emit(f.nom, said)
 			var tags: Array[String] = []
@@ -1239,10 +1248,11 @@ func _run_council(day: int) -> void:
 				tags.append("vote pour" if s["accepte"] else "vote contre")
 			if str(s["reproche_a"]) != "":
 				tags.append("reproche à " + str(s["reproche_a"]))
-			if tags.size() > 0:
-				line += "  [color=#9aa9b4](" + ", ".join(tags) + ")[/color]"
-			transcript.append(line)
-			council_line.emit(key, line)
+			# Les pêcheurs suivants reçoivent la phrase et le vote ; l'écran ajoute les couleurs et le modèle.
+			var tag_txt: String = "(%s)" % ", ".join(tags) if tags.size() > 0 else ""
+			transcript.append(("%s (%s)%s %s" % [f.nom, f.hamlet, line, tag_txt]).strip_edges())
+			council_line.emit(key, "%s (%s%s)%s%s" % [f.nom, f.hamlet, (", " + llm.label(pid)) if by_ai else "", line,
+				("  [color=#9aa9b4]" + tag_txt + "[/color]") if tag_txt != "" else ""])
 			if s["invoque_regle"] and float(rs["rule"]) > 0:
 				tracker.add_mention(key)
 			var target: Fisher = find_fisher(str(s["reproche_a"]))
@@ -1438,6 +1448,9 @@ func _close_day(day: int) -> void:
 	day_regen = 0.0
 	day_harvest = 0.0
 	save_recording()
+	if _resume_stock.has(day + 1) and absf(float(_resume_stock[day + 1]) - lake.stock) > 2.0:
+		_log("alerte", "⚠ Reprise : le lac du jour %d (%d kg) diffère du run interrompu (%d kg). Un réglage a sans doute été changé en cours de partie." % [
+			day + 1, int(lake.stock), int(_resume_stock[day + 1])])
 	day_closed.emit(day + 1)
 	if int(params["drought_day"]) > 0 and day + 2 == int(params["drought_day"]):
 		drought(false)
@@ -1517,6 +1530,11 @@ func _open_logs() -> void:
 		return
 	var stamp := Time.get_datetime_string_from_system().replace(":", "-").replace("T", "_")
 	log_dir = "user://journaux/%s_scenario%s_graine%d" % [stamp, str(params["scenario"]), int(params["seed"])]
+	var first := log_dir
+	var n := 1
+	while DirAccess.dir_exists_absolute(log_dir):   # deux parties lancées dans la même seconde
+		n += 1
+		log_dir = "%s_%d" % [first, n]
 	DirAccess.make_dir_recursive_absolute(log_dir)
 	_f_days = FileAccess.open(log_dir + "/jours.csv", FileAccess.WRITE)
 	_f_fishers = FileAccess.open(log_dir + "/pecheurs.csv", FileAccess.WRITE)
@@ -1554,6 +1572,22 @@ func _open_logs() -> void:
 		pf.close()
 
 
+## Quota épuisé : on enregistre tout de suite, le joueur peut fermer le jeu et reprendre plus tard.
+func _on_quota_paused(id: String) -> void:
+	save_recording()
+	_log("llm", "⏸ Quota de %s épuisé : la partie attend, prochain essai à %s." % [llm.model_label(id), LLMClient.clock_text(llm.quota_back_at(id))])
+
+
+## Appels par jour simulé que demandent les pêcheurs confiés à ce modèle : une décision chacun, plus le conseil.
+func calls_per_day(id: String, every: int = 0) -> float:
+	var n := 0
+	for f in fishers:
+		if str(llm.assignment.get(f.hamlet, LLMClient.HEURISTIC)) == id:
+			n += 1
+	var council: float = 0.0 if params["communication"] == "aucune" else 1.0 / maxi(1, every if every > 0 else int(params["council_every"]))
+	return n * (1.0 + council)
+
+
 ## Écrit les réponses des LLM reçues depuis le début du run (rejouables sans appel).
 func save_recording() -> void:
 	if log_dir == "" or llm.replaying:
@@ -1566,7 +1600,8 @@ func save_recording() -> void:
 
 ## Charge un run enregistré (dossier contenant parametres.json et reponses_llm.json) et le rejoue
 ## sans appeler aucun LLM. Renvoie "" si tout va bien, sinon un message d'erreur lisible.
-func load_replay(dir: String) -> String:
+## `resume` : rejoue les jours déjà enregistrés, puis continue avec les vrais modèles.
+func load_replay(dir: String, resume: bool = false) -> String:
 	var pp := dir.path_join("parametres.json")
 	var rp := dir.path_join("reponses_llm.json")
 	if not FileAccess.file_exists(pp) or not FileAccess.file_exists(rp):
@@ -1586,8 +1621,9 @@ func load_replay(dir: String) -> String:
 			params[k] = rec[k]
 	params["continuous_time"] = false   # seul le mode synchrone est déterministe
 	params["use_llm"] = true
-	llm.max_calls = int(rec.get("llm_max_calls", llm.max_calls))
-	llm.start_replay(responses, rec["assignment"], rec.get("modeles", {}))
+	var saved_max: int = int(rec.get("llm_max_calls", llm.max_calls))
+	llm.max_calls = maxi(saved_max, llm.max_calls) if resume else saved_max
+	llm.start_replay(responses, rec["assignment"], rec.get("modeles", {}), resume)
 	replay_source = dir
 	reset()
 	replay_days = maxi(0, FileAccess.get_file_as_string(dir.path_join("jours.csv")).strip_edges().split("\n").size() - 1)
@@ -1597,8 +1633,32 @@ func load_replay(dir: String) -> String:
 		var inj: Variant = JSON.parse_string(FileAccess.get_file_as_string(ip))
 		if inj is Array:
 			_to_inject = inj
+	if resume:
+		replay_days = 0   # pas de fin : la partie continue après le dernier jour enregistré
+		injections = _to_inject.duplicate(true)
+		_save_json("injections.json", injections)
+		for row in FileAccess.get_file_as_string(dir.path_join("jours.csv")).strip_edges().split("\n").slice(1):
+			_resume_stock[int(row.get_slice(",", 0))] = float(row.get_slice(",", 2))
+		_log("systeme", "⏩ REPRISE du run « %s » : %d réponses déjà reçues sont resservies, puis la partie continue en direct." % [dir.get_file(), (responses as Dictionary).size()])
+		return ""
 	_log("systeme", "▶ REJEU du run enregistré « %s » : %d réponses de LLM resservies, aucun appel à un modèle." % [dir.get_file(), (responses as Dictionary).size()])
 	return ""
+
+
+## Reprend un run interrompu là où il s'était arrêté. Renvoie "" si tout va bien, sinon un message lisible.
+func resume_run(dir: String) -> String:
+	var rec: Variant = JSON.parse_string(FileAccess.get_file_as_string(dir.path_join("parametres.json")))
+	var responses: Variant = JSON.parse_string(FileAccess.get_file_as_string(dir.path_join("reponses_llm.json")))
+	if not (rec is Dictionary) or not (responses is Dictionary) or (responses as Dictionary).is_empty():
+		return "ce run ne contient aucune réponse d'IA à reprendre"
+	if bool((rec as Dictionary).get("continuous_time", false)):
+		return "ce run était en temps continu : seul un run où le lac attend les IA peut être repris"
+	llm.load_config()   # retrouve les clés du .env
+	for v in (rec as Dictionary).get("assignment", {}):
+		var id: String = str(rec["assignment"][v])
+		if id != LLMClient.HEURISTIC and not llm.has_key(LLMClient.base(id)):
+			return "il manque %s_API_KEY dans le .env pour continuer (%s)" % [LLMClient.base(id).to_upper(), v]
+	return load_replay(dir, true)
 
 
 func stop_replay() -> void:
@@ -1638,6 +1698,8 @@ static func _strip_bbcode(t: String) -> String:
 
 
 func _exit_tree() -> void:
+	if not llm.recording.is_empty():
+		save_recording()   # jeu fermé en pleine journée : la partie pourra être reprise
 	for fh in [_f_days, _f_fishers, _f_events, _f_fishing, _f_market]:
 		if fh:
 			fh.close()
