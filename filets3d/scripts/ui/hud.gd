@@ -62,6 +62,8 @@ var cinema_hint: Label
 var btn_start: Button
 var btn_pause: Button
 var btn_reset: Button
+var btn_drought: Button
+var params_note: Label
 var scen_opt: OptionButton
 var speed_lbl: Label
 var speed_slider: HSlider
@@ -560,14 +562,15 @@ func _build_params() -> Control:
 	var scroll: ScrollContainer = made[0]
 	var v: VBoxContainer = made[1]
 	var note := Label.new()
-	note.text = "★ s'applique tout de suite. Les autres réglages s'appliquent au bouton « Appliquer et réinitialiser »."
+	params_note = note
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD
 	note.add_theme_color_override("font_color", C_MUTED)
 	note.add_theme_font_size_override("font_size", UiKit.T_SMALL)
 	v.add_child(note)
 	_section(v, "En direct")
 	var live := HFlowContainer.new()
-	live.add_child(_btn("Sécheresse", func(): sim.drought(), "Choc ponctuel : divise le stock par deux"))
+	btn_drought = _btn("Sécheresse", func(): sim.drought())
+	live.add_child(btn_drought)
 	live.add_child(_btn("Cinéma", func(): cinema_requested.emit(), "La caméra se promène toute seule, l'interface disparaît (touche C)"))
 	live.add_child(_btn("Vue d'ensemble", func(): reset_view_requested.emit(), "Recadre tout le lac (touche R)"))
 	live.add_child(_btn("Masquer l'interface", toggle_ui, "Touche H"))
@@ -634,6 +637,7 @@ func _build_params() -> Control:
 			atmo.weather_mode = WEATHER_CHOICES[i][1]
 		sim.force_weather(WEATHER_CHOICES[i][2])
 	wo.item_selected.connect(on_w)
+	wo.set_meta("run_setting", true)
 	_labeled(v, "★ Météo (agit sur la pêche réaliste)", wo)
 	var sc := CheckBox.new()
 	sc.text = "★ Saisons (couleurs, neige ; température de l'eau à la prochaine partie)"
@@ -643,6 +647,7 @@ func _build_params() -> Control:
 		if atmo:
 			atmo.seasons_enabled = b
 	sc.toggled.connect(on_sc)
+	sc.set_meta("run_setting", true)
 	v.add_child(sc)
 	var ss := SpinBox.new()
 	ss.min_value = 5
@@ -653,6 +658,7 @@ func _build_params() -> Control:
 		if atmo:
 			atmo.season_length = int(x)
 	ss.value_changed.connect(on_ss)
+	ss.set_meta("run_setting", true)
 	_labeled(v, "★ Durée d'une saison (jours simulés)", ss)
 	_section(v, "Expérience")
 	_spin(v, "seed", "Graine aléatoire (reproductibilité)", 0, 99999, false)
@@ -670,7 +676,9 @@ func _build_params() -> Control:
 	v.add_child(llm_info)
 	var lb := HBoxContainer.new()
 	lb.add_child(_btn("Tester les connexions", _on_test_llm, "Envoie une petite requête à chaque fournisseur utilisé"))
-	lb.add_child(_btn("Recharger le .env", _on_reload_env, "Relit le fichier .env sans relancer le jeu"))
+	var reload := _btn("Recharger le .env", _on_reload_env, "Relit le fichier .env sans relancer le jeu")
+	reload.set_meta("run_setting", true)
+	lb.add_child(reload)
 	v.add_child(lb)
 	llm_test_lbl = RichTextLabel.new()
 	llm_test_lbl.bbcode_enabled = true
@@ -1163,6 +1171,28 @@ func _update_buttons() -> void:
 	scen_opt.visible = not sim.started
 	btn_pause.disabled = not sim.started
 	btn_pause.text = "Pause" if (sim.running or not sim.started) else "▶ Reprendre"
+	if btn_drought:
+		btn_drought.disabled = sim.llm.replaying
+		btn_drought.tooltip_text = "Indisponible pendant un rejeu : le run enregistré ne peut pas être modifié" if sim.llm.replaying else "Choc ponctuel : divise le stock par deux"
+	_lock_run_settings(sim.llm.replaying)
+
+
+## Un rejeu se regarde sans se modifier : tout ce qui change la partie est verrouillé (caméra, vitesse et affichage restent libres).
+func _lock_run_settings(locked: bool) -> void:
+	scen_opt.disabled = locked
+	if params_note:
+		params_note.text = "Rejeu en cours : les réglages de la partie sont verrouillés. « Revenir aux vrais modèles » (Étude → Expériences) les libère." if locked \
+			else "★ s'applique tout de suite. Les autres réglages s'appliquent au bouton « Appliquer et réinitialiser »."
+	if right == null:
+		return
+	for n in _all_children(right):
+		if n.has_meta("key") or n.has_meta("run_setting"):
+			if n is BaseButton:
+				(n as BaseButton).disabled = locked
+			elif n is SpinBox:
+				(n as SpinBox).editable = not locked
+			elif n is Slider:
+				(n as Slider).editable = not locked
 
 
 func _record_run() -> void:
@@ -1178,11 +1208,14 @@ func _on_reset() -> void:
 
 
 func _do_reset() -> void:
+	feed.clear()
+	council_log.clear()
+	if sim.llm.replaying:
+		sim.load_replay(sim.replay_source)   # recharge aussi les événements du run (sécheresse…), déjà consommés
+		return
 	for k in pending:
 		sim.params[k] = pending[k]
 	pending.clear()
-	feed.clear()
-	council_log.clear()
 	sim.reset()
 
 

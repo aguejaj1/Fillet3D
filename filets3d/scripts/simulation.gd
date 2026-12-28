@@ -472,23 +472,26 @@ func _sample() -> void:
 
 
 ## `injected` : déclenchée en direct (bouton) ; elle est alors enregistrée pour être rejouée au même instant.
+## Pendant un rejeu, seules les sécheresses du run enregistré ont lieu : le bouton n'a pas d'effet.
 func drought(injected: bool = true) -> void:
+	if injected and llm.replaying:
+		return
 	lake.shock(0.5)
 	ghost.stock *= 0.5
 	if fishing != null:
 		fishing.on_drought()
 	markers.append({"t": time_days, "kind": "secheresse", "label": "sécheresse"})
 	_log("choc", "☀ Sécheresse : le stock est divisé par deux (%d kg)." % int(lake.stock))
-	if injected and not llm.replaying:
+	if injected:
 		_record_injection({"type": "secheresse"})
 
 
 ## Impose le temps qu'il fait ("" = automatique). Sans effet avec le modèle d'origine, où la météo est décorative.
 func force_weather(etat: String, injected: bool = true) -> void:
-	if weather == null:
+	if weather == null or (injected and llm.replaying):
 		return
 	weather.force(etat, float(_tick) / Tuning.TICKS_PER_DAY)
-	if injected and started and not llm.replaying:
+	if injected and started:
 		_record_injection({"type": "meteo", "etat": etat})
 
 
